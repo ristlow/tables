@@ -36,7 +36,7 @@ Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGP
 
 `list_tables` includes visible locations, even empty ones, and each table’s last edit time. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
 
-`format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. Command-Z undoes the batch in one step.
+`format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. If a style is invalid, the error points to the field, such as `formats[1].fill` for the second entry, and nothing changes. Command-Z undoes the batch in one step.
 
 ```json
 {
@@ -51,6 +51,8 @@ Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGP
 `screenshot_table` returns a PNG of the grid so an agent can check the layout. It draws the saved entries and any committed edits without capturing the screen or switching tables. Pass a `range` to see a particular area. A large table comes back a section at a time, with the range shown in the image.
 
 `sort_rows` leaves the header and closing total in place when it chooses the range. Pass an explicit range for a different selection. Inserting or deleting rows or columns returns the affected `range`, such as `3:4` or `B:D`.
+
+After an edit, `errors` lists current formula errors, if any. Check `new_errors` for errors that appeared or changed kind. An error that simply moved with its cell stays out of `new_errors`. Each list shows up to 100 cells independently, and `new_errors` is `{}` when nothing new went wrong.
 
 `delete_table` moves one table to Recently Deleted for 30 days. For a synced table, this also removes the file from the drive. `list_deleted_tables` shows the used range, last edit, deletion time and days left for each recoverable table in a visible location. Times are in UTC. `restore_table` puts one back in its original location. Only you can delete a table permanently before the 30 days are up, from Recently Deleted in Tables.
 

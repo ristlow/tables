@@ -412,37 +412,18 @@ impl Sheet {
             .filter(|r| r.contains(at))
     }
 
-    /// Reorders the rows of `region` by one column. Empty cells always sort last.
-    pub fn sort(&mut self, region: Rect, col: u32, descending: bool, values: &Values) {
-        let key = |row: u32| {
-            values
-                .get(&Pos::new(col, row))
-                .map_or(Value::Empty, |c| c.value.clone())
-        };
-        let mut order: Vec<(u32, Value)> = (region.min.row..=region.max.row)
-            .map(|r| (r, key(r)))
-            .collect();
-        order.sort_by(|(_, a), (_, b)| {
-            let empty = |v: &Value| *v == Value::Empty;
-            empty(a).cmp(&empty(b)).then_with(|| {
-                if descending {
-                    b.compare(a)
-                } else {
-                    a.compare(b)
-                }
-            })
-        });
+    /// Moves the cells and shifts relative references by the distance each row travels.
+    pub fn sort(&mut self, order: &RowOrder) {
         let old = self.cells.clone();
-        for (i, (from, _)) in order.iter().enumerate() {
-            let to = region.min.row + i as u32;
-            for col in region.min.col..=region.max.col {
-                let mut cell = old.get(&Pos::new(col, *from)).cloned().unwrap_or_default();
-                if cell.is_formula() {
-                    cell.input =
-                        parse::shift_input(&cell.input, 0, i64::from(to) - i64::from(*from)).into();
-                }
-                self.put(Pos::new(col, to), cell);
+        for from in order.region.iter() {
+            let to = order.moved_pos(from);
+            let mut cell = old.get(&from).cloned().unwrap_or_default();
+            if cell.is_formula() {
+                cell.input =
+                    parse::shift_input(&cell.input, 0, i64::from(to.row) - i64::from(from.row))
+                        .into();
             }
+            self.put(to, cell);
         }
     }
 
@@ -649,6 +630,25 @@ impl Series {
     }
 }
 
+/// A sort's destination for each original row. Only cells in the sorted columns move.
+pub struct RowOrder {
+    region: Rect,
+    destination: Vec<u32>,
+}
+
+impl RowOrder {
+    pub fn moved_pos(&self, p: Pos) -> Pos {
+        if self.region.contains(p) {
+            Pos::new(
+                p.col,
+                self.destination[(p.row - self.region.min.row) as usize],
+            )
+        } else {
+            p
+        }
+    }
+}
+
 /// Computes a sheet's values, keeping parsed formulas between runs.
 #[derive(Default)]
 pub struct Calc {
@@ -678,6 +678,34 @@ enum Mark {
 }
 
 impl Calc {
+    /// Order rows by one column's current values. Empty cells always sort last.
+    pub fn sort_order(&self, region: Rect, col: u32, descending: bool) -> RowOrder {
+        let mut rows: Vec<_> = (region.min.row..=region.max.row)
+            .map(|row| {
+                let cell = self.values.get(&Pos::new(col, row));
+                (row, cell.map_or(&Value::Empty, |c| &c.value))
+            })
+            .collect();
+        rows.sort_by(|&(_, a), &(_, b)| {
+            let empty = |v: &Value| *v == Value::Empty;
+            empty(a).cmp(&empty(b)).then_with(|| {
+                if descending {
+                    b.compare(a)
+                } else {
+                    a.compare(b)
+                }
+            })
+        });
+        let mut destination = vec![0; rows.len()];
+        for (i, (from, _)) in rows.into_iter().enumerate() {
+            destination[(from - region.min.row) as usize] = region.min.row + i as u32;
+        }
+        RowOrder {
+            region,
+            destination,
+        }
+    }
+
     pub fn values(&self) -> &Values {
         &self.values
     }

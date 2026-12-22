@@ -425,7 +425,7 @@ fn sorting_moves_whole_rows_and_leaves_headers_and_totals() {
     assert_eq!(s.sort_region(pos("A2")), Some(region));
     assert_eq!(s.sort_region(pos("C4")), Some(region));
     assert_eq!(s.sort_within(rect("A1:C5")), Some(region));
-    s.sort(region, 1, false, calc(&s).values());
+    s.sort(&calc(&s).sort_order(region, 1, false));
     let col = |c: &str| {
         (2..=5)
             .map(|r| shown(&s, &format!("{c}{r}")))

@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rune::{LocalTime, Tx};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value as Json, json};
 
 use crate::app::{App, now_ms, now_serial};
 use crate::edit::tidy;
 use crate::engine::functions::FUNCTIONS;
 use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
+use crate::engine::value::ErrorKind;
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
 };
@@ -23,7 +24,7 @@ use crate::sync::LOCAL;
 const READ_LIMIT: u32 = 5_000;
 /// The most cells one call may format beyond the ones in use, each of which it creates.
 const FORMAT_LIMIT: u64 = 20_000;
-/// The most formula results or errors one edit reports.
+/// The most entries in each of results, errors and new_errors.
 const REPORT_LIMIT: usize = 100;
 
 type Reply = Result<Json, String>;
@@ -36,7 +37,8 @@ pub fn instructions() -> String {
          Cells are named as in Excel: B2, A1:C9, \
          A:A. Use formulas for anything computed, so the table stays live. Right after \
          create_table, call open_table, so the person watches it take shape. The title already \
-         shows above the cells, so leave it out of them. There are no charts, merged cells, or formulas \
+         shows above the cells, so leave it out of them. After an edit, check new_errors for \
+         formula errors that appeared or changed. There are no charts, merged cells, or formulas \
          that read other tables. Functions: {}.",
         names.join(", ")
     )
@@ -153,8 +155,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "write_cells",
-            "Write a block of cells. Returns the results of the formulas written and any errors \
-             now in the table.",
+            "Write a block of cells. Returns formula results, current errors and new_errors \
+             for cells where an error appeared or changed.",
             false,
             &["table", "start", "rows"],
             json!({
@@ -174,8 +176,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "insert_rows_or_columns",
-            "Insert empty rows or columns. Returns the inserted range, such as 3:4 or B:D. \
-             Formulas follow the cells they name.",
+            "Insert empty rows or columns. Formulas follow the cells they name. Returns the \
+             inserted range, such as 3:4 or B:D, and new_errors.",
             false,
             &["table", "at"],
             json!({
@@ -186,8 +188,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "delete_rows_or_columns",
-            "Delete whole rows or columns with everything in them. Returns the deleted range, \
-             such as 3:4 or B:D. Formulas follow the cells they name.",
+            "Delete whole rows or columns with everything in them. Formulas follow the cells they \
+             name. Returns the deleted range, such as 3:4 or B:D, and new_errors.",
             false,
             &["table", "at"],
             json!({
@@ -198,7 +200,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "sort_rows",
-            "Sort rows by one column.",
+            "Sort rows by one column. Returns the sorted range and new_errors. Existing errors \
+             that move with their rows don't count as new.",
             false,
             &["table", "column"],
             json!({
@@ -295,26 +298,62 @@ struct Formatting {
     fields: Map<String, Json>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy)]
 struct Restyle {
-    range: String,
     bold: Option<bool>,
     italic: Option<bool>,
-    #[serde(default, deserialize_with = "given")]
     align: Option<Option<HAlign>>,
-    #[serde(default, deserialize_with = "given")]
     color: Option<Option<Tint>>,
-    #[serde(default, deserialize_with = "given")]
     fill: Option<Option<Tint>>,
     format: Option<Format>,
-    #[serde(default, deserialize_with = "given")]
     decimals: Option<Option<u8>>,
 }
 
-/// Tells a property set to null from one left out.
-fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
+/// Keep the property name on an error, and tell an explicit null from a property left out.
+fn given<T: DeserializeOwned>(
+    fields: &mut Map<String, Json>,
+    name: &str,
+) -> Result<Option<T>, String> {
+    fields
+        .remove(name)
+        .map(from)
+        .transpose()
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+impl Restyle {
+    fn read(mut fields: Map<String, Json>) -> Result<(String, Self), String> {
+        let range = given(&mut fields, "range")?.ok_or("range: Give a range like A1:D1.")?;
+        let style = Self {
+            bold: given(&mut fields, "bold")?.flatten(),
+            italic: given(&mut fields, "italic")?.flatten(),
+            align: given(&mut fields, "align")?,
+            color: given(&mut fields, "color")?,
+            fill: given(&mut fields, "fill")?,
+            format: given(&mut fields, "format")?.flatten(),
+            decimals: given(&mut fields, "decimals")?,
+        };
+        if let Some(name) = fields.keys().next() {
+            return Err(format!("{name}: Unknown style property."));
+        }
+        if style.decimals.flatten().is_some_and(|d| d > 10) {
+            return Err("decimals: Use a number from 0 to 10.".into());
+        }
+        Ok((range, style))
+    }
+
+    fn apply(self, st: &mut Style) {
+        st.bold = self.bold.unwrap_or(st.bold);
+        st.italic = self.italic.unwrap_or(st.italic);
+        st.align = self.align.unwrap_or(st.align);
+        st.color = self.color.unwrap_or(st.color);
+        st.fill = self.fill.unwrap_or(st.fill);
+        if let Some(format) = self.format {
+            st.format = format;
+            st.decimals = None;
+        }
+        st.decimals = self.decimals.unwrap_or(st.decimals);
+    }
 }
 
 #[derive(Deserialize)]
@@ -617,8 +656,21 @@ fn table_info(app: &App, doc: &Doc) -> Json {
     out
 }
 
-/// What an agent needs to check an edit: the formulas it wrote, and every error in the table.
-fn report(app: &App, id: &str, wrote: Option<Rect>) -> Reply {
+type Errors = BTreeMap<Pos, ErrorKind>;
+
+fn errors(calc: &Calc) -> impl Iterator<Item = (Pos, ErrorKind)> {
+    calc.values().iter().filter_map(|(&p, c)| match c.value {
+        Value::Err(e) => Some((p, e)),
+        _ => None,
+    })
+}
+
+fn previous_errors(app: &App, i: usize) -> Errors {
+    with_results(app, i, |_, calc| errors(calc).collect())
+}
+
+/// Compare each cell with its own previous error, at the address it moved to.
+fn report(app: &App, id: &str, wrote: Option<Rect>, before: Errors) -> Reply {
     let i = find(app, id)?;
     Ok(with_results(app, i, |sheet, calc| {
         let mut out = table_info(app, &app.docs[i]);
@@ -633,21 +685,26 @@ fn report(app: &App, id: &str, wrote: Option<Rect>) -> Reply {
             out["range"] = json!(r.to_string());
             out["results"] = Json::Object(results);
         }
-        let errors: Map<String, Json> = calc
-            .values()
-            .iter()
-            .filter_map(|(p, c)| match c.value {
-                Value::Err(e) => Some((
-                    p.to_string(),
-                    json!(format!("{} {}", e.text(), e.explain())),
-                )),
-                _ => None,
-            })
-            .take(REPORT_LIMIT)
-            .collect();
-        if !errors.is_empty() {
-            out["errors"] = Json::Object(errors);
+        // An existing error past the reporting limit is still old. A new one must
+        // show up even when the first hundred errors all predate the edit.
+        let mut all = Map::new();
+        let mut new = Map::new();
+        for (p, e) in errors(calc) {
+            let message = || json!(format!("{} {}", e.text(), e.explain()));
+            if all.len() < REPORT_LIMIT {
+                all.insert(p.to_string(), message());
+            }
+            if before.get(&p) != Some(&e) {
+                new.insert(p.to_string(), message());
+                if new.len() == REPORT_LIMIT {
+                    break;
+                }
+            }
         }
+        if !all.is_empty() {
+            out["errors"] = Json::Object(all);
+        }
+        out["new_errors"] = Json::Object(new);
         out
     }))
 }
@@ -674,65 +731,61 @@ fn create(app: &mut App, a: Create, tx: &mut Tx) -> Reply {
     }
     app.touched_at(0, tx);
     app.show_visible(tx);
-    report(app, &id, wrote)
+    report(app, &id, wrote, Errors::new())
 }
 
 fn write(app: &mut App, a: Write, tx: &mut Tx) -> Reply {
     let i = find(app, &a.table)?;
     let start = cell(&a.start)?;
     let wrote = block(start, &a.rows)?;
-    let id = app.docs[i].id.clone();
+    let before = previous_errors(app, i);
     app.change_at(i, tx, |s| enter(s, start, &a.rows));
-    report(app, &id, wrote)
+    report(app, &a.table, wrote, before)
 }
 
 fn format(app: &mut App, a: Formatting, tx: &mut Tx) -> Reply {
     let Formatting { table, mut fields } = a;
     let i = find(app, &table)?;
-    let formats: Vec<Restyle> = match fields.remove("formats") {
-        Some(list) if fields.is_empty() => from(list)?,
-        Some(_) => return Err("Put each range and its style inside formats.".into()),
-        None => vec![from(Json::Object(fields))?],
-    };
-    if formats.is_empty() {
-        return Err("Give at least one range to format.".into());
-    }
 
     // Check the whole request against the original sheet before making a single undo step.
     let sheet = &app.docs[i].sheet;
     let mut new = 0;
     let mut edits = Vec::new();
-    for style in &formats {
-        if style.decimals.flatten().is_some_and(|d| d > 10) {
-            return Err("decimals goes up to 10.".into());
-        }
-        for range in style.range.split(',') {
-            let r = sheet.trim(rect(range.trim())?);
+    let mut check = |fields| -> Result<(), String> {
+        let (ranges, style) = Restyle::read(fields)?;
+        for range in ranges.split(',') {
+            let r = sheet.trim(rect(range.trim()).map_err(|e| format!("range: {e}"))?);
             // A distant cell doesn't make all the empty cells before it free to format.
             new += u64::from(r.cols()) * u64::from(r.rows()) - sheet.filled(r).len() as u64;
             if new > FORMAT_LIMIT {
-                return Err("That is too many cells to format at once.".into());
+                return Err("range: That is too many cells to format at once.".into());
             }
             edits.push((r, style));
         }
+        Ok(())
+    };
+    match fields.remove("formats") {
+        None => check(fields)?,
+        Some(_) if !fields.is_empty() => {
+            return Err("Put each range and its style inside formats.".into());
+        }
+        Some(Json::Array(items)) if !items.is_empty() => {
+            for (index, item) in items.into_iter().enumerate() {
+                let Json::Object(fields) = item else {
+                    return Err(format!("formats[{index}]: Give a range and its style."));
+                };
+                check(fields).map_err(|e| format!("formats[{index}].{e}"))?;
+            }
+        }
+        Some(_) => return Err("formats: Give a list of at least one range and style.".into()),
     }
+    let before = previous_errors(app, i);
     app.change_at(i, tx, |s| {
-        for (r, a) in edits {
-            s.restyle(r, |st| {
-                st.bold = a.bold.unwrap_or(st.bold);
-                st.italic = a.italic.unwrap_or(st.italic);
-                st.align = a.align.unwrap_or(st.align);
-                st.color = a.color.unwrap_or(st.color);
-                st.fill = a.fill.unwrap_or(st.fill);
-                if let Some(format) = a.format {
-                    st.format = format;
-                    st.decimals = None;
-                }
-                st.decimals = a.decimals.unwrap_or(st.decimals);
-            })
+        for (r, style) in edits {
+            s.restyle(r, |st| style.apply(st))
         }
     });
-    report(app, &table, None)
+    report(app, &table, None, before)
 }
 
 fn lines(app: &mut App, a: Lines, delete: bool, tx: &mut Tx) -> Reply {
@@ -764,9 +817,14 @@ fn lines(app: &mut App, a: Lines, delete: bool, tx: &mut Tx) -> Reply {
         format!("{}:{}", at + 1, at + count)
     };
     let count = i64::from(count) * if delete { -1 } else { 1 };
-    let id = app.docs[i].id.clone();
-    app.change_at(i, tx, |s| s.splice(Splice { cols, at, count }));
-    let mut out = report(app, &id, None)?;
+    let edit = Splice { cols, at, count };
+    let before = with_results(app, i, |_, calc| {
+        errors(calc)
+            .filter_map(|(p, e)| Some((edit.moved_pos(p)?, e)))
+            .collect()
+    });
+    app.change_at(i, tx, |s| s.splice(edit));
+    let mut out = report(app, &a.table, None, before)?;
     out["range"] = json!(range);
     Ok(out)
 }
@@ -792,10 +850,13 @@ fn sort(app: &mut App, a: Sort, tx: &mut Tx) -> Reply {
         None => sheet.sort_region(Pos::new(col, u32::from(sheet.header))),
     };
     let region = region.ok_or("There aren’t two filled rows there to sort.")?;
-    let values = with_results(app, i, |_, calc| calc.values().clone());
-    let id = app.docs[i].id.clone();
-    app.change_at(i, tx, |s| s.sort(region, col, a.descending, &values));
-    let mut out = report(app, &id, None)?;
+    let (order, before) = with_results(app, i, |_, calc| {
+        let order = calc.sort_order(region, col, a.descending);
+        let before = errors(calc).map(|(p, e)| (order.moved_pos(p), e)).collect();
+        (order, before)
+    });
+    app.change_at(i, tx, |s| s.sort(&order));
+    let mut out = report(app, &a.table, None, before)?;
     out["sorted"] = json!(region.to_string());
     Ok(out)
 }
@@ -808,6 +869,7 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
         .iter()
         .map(|(name, w)| Ok((column(name)?, *w)))
         .collect::<Result<Vec<_>, String>>()?;
+    let before = previous_errors(app, i);
     if let Some(title) = &a.title {
         app.rename_at(i, title.trim(), tx)?;
     }
@@ -818,7 +880,7 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
             s.set_width(col, w);
         }
     });
-    report(app, &id, None)
+    report(app, &id, None, before)
 }
 
 fn open(app: &mut App, a: Table, tx: &mut Tx) -> Reply {

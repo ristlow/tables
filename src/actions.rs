@@ -350,8 +350,8 @@ impl App {
             self.sheet().sort_region(Pos::new(col, sel.active.row))
         };
         if let Some(region) = region {
-            let values = self.calc.values().clone();
-            self.change(tx, |s| s.sort(region, col, descending, &values));
+            let order = self.calc.sort_order(region, col, descending);
+            self.change(tx, |s| s.sort(&order));
         }
     }
 

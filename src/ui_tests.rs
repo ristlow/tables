@@ -921,6 +921,144 @@ mod agent {
     }
 
     #[test]
+    fn a_bad_style_names_its_entry_and_field_without_applying_the_batch() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        for (entry, field) in [
+            (json!({"range":"B2", "fill":"NotAColor"}), "fill"),
+            (json!({"range":"B2", "color":"NotAColor"}), "color"),
+            (json!({"range":"B2", "bold":"yes"}), "bold"),
+            (json!({"range":"B2", "align":"Middle"}), "align"),
+            (json!({"range":"B2", "decimals":11}), "decimals"),
+            (json!({"range":"B2", "bord":true}), "bord"),
+            (json!({"range":"A1,B2:"}), "range"),
+            (json!({"range":"B2:Z1000"}), "range"),
+            (json!({"italic":true}), "range"),
+        ] {
+            let args = json!({"table":id, "formats":[{"range":"A1","bold":true}, entry]});
+            let Err(error) = w.agent("format_cells", args) else {
+                panic!("Accepted {entry}");
+            };
+            assert!(
+                error.starts_with(&format!("formats[1].{field}:")),
+                "{error}"
+            );
+            if field == "fill" {
+                assert!(error.contains("\"NotAColor\" isn’t a color"));
+            }
+        }
+        assert!(w.rt.state.sheet().cells().is_empty());
+        assert!(w.rt.state.doc().undo.is_empty());
+    }
+
+    #[test]
+    fn an_error_follows_its_cell_through_row_and_column_edits() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let args = json!({"table":id, "start":"A1", "rows":[
+            [2, "=1/0"], [null, "=1/0", "=A1", "=C2+1"]
+        ]});
+        let written = w.agent("write_cells", args).unwrap();
+        assert_eq!(written["new_errors"], written["errors"]);
+
+        for (at, moved) in [("1", "B4"), ("A", "D4")] {
+            let args = json!({"table":id, "at":at, "count":2});
+            let out = w.agent("insert_rows_or_columns", args).unwrap();
+            assert_eq!(out["errors"][moved], written["errors"]["B2"]);
+            assert_eq!(out["new_errors"], json!({}));
+        }
+        let out = w
+            .agent(
+                "delete_rows_or_columns",
+                json!({"table":id, "at":"1", "count":3}),
+            )
+            .unwrap();
+        assert_eq!(out["errors"]["D1"], written["errors"]["B2"]);
+        assert_eq!(out["new_errors"].as_object().unwrap().len(), 2);
+        for at in ["E1", "F1"] {
+            assert!(out["new_errors"][at].as_str().unwrap().starts_with("#REF!"));
+            assert_eq!(out["new_errors"][at], out["errors"][at]);
+        }
+        let out = w
+            .agent(
+                "delete_rows_or_columns",
+                json!({"table":id, "at":"A", "count":2}),
+            )
+            .unwrap();
+        assert_eq!(out["errors"]["B1"], written["errors"]["B2"]);
+        assert_eq!(out["new_errors"], json!({}));
+    }
+
+    #[test]
+    fn deleting_a_column_can_replace_an_error_with_a_different_one() {
+        let mut w = Window::open();
+        let made = w
+            .agent(
+                "create_table",
+                json!({"title":"Other", "rows":[
+                    [0, "=1/A1", "=1/0"]
+                ]}),
+            )
+            .unwrap();
+        assert_eq!(made["new_errors"], made["errors"]);
+        let args = json!({"table":made["id"], "at":"A"});
+        let out = w.agent("delete_rows_or_columns", args).unwrap();
+        assert!(
+            out["new_errors"]["A1"]
+                .as_str()
+                .unwrap()
+                .starts_with("#REF!")
+        );
+        assert_eq!(out["new_errors"].as_object().unwrap().len(), 1);
+        assert_eq!(out["errors"]["B1"], made["errors"]["C1"]);
+        assert_eq!(w.rt.state.doc().title, "Monthly Budget");
+    }
+
+    #[test]
+    fn only_errors_inside_a_sort_follow_their_rows() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        // B1 and B2 read the stationary D column. One formula recovers, the other
+        // breaks in its place. C1 travels with its error. E1 and E2 stay put.
+        let args = json!({"table":id, "start":"A1", "rows":[
+            [2, "=1/D1", "=1/0", 0, "=1/0"],
+            [1, "=2/D2", 7, 1, "=1/(A1-1)"]
+        ]});
+        let written = w.agent("write_cells", args).unwrap();
+        let out = w
+            .agent(
+                "sort_rows",
+                json!({"table":id, "column":"A", "range":"A1:C2"}),
+            )
+            .unwrap();
+        let div = &written["errors"]["C1"];
+        assert_eq!(
+            out["errors"],
+            json!({"B1":div, "C2":div, "E1":div, "E2":div})
+        );
+        assert_eq!(out["new_errors"], json!({"B1":div, "E2":div}));
+        let again = w
+            .agent(
+                "sort_rows",
+                json!({"table":id, "column":"A", "range":"A1:C2"}),
+            )
+            .unwrap();
+        assert_eq!(again["new_errors"], json!({}));
+    }
+
+    #[test]
+    fn old_errors_cannot_crowd_new_ones_out_of_a_report() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let args = json!({"table":id, "start":"A1", "rows":vec![["=1/0"]; 101]});
+        w.agent("write_cells", args).unwrap();
+        let args = json!({"table":id, "start":"B1", "rows":[["=1/0"]]});
+        let out = w.agent("write_cells", args).unwrap();
+        assert_eq!(out["errors"].as_object().unwrap().len(), 100);
+        assert_eq!(out["new_errors"], json!({"B1":out["errors"]["A1"]}));
+    }
+
+    #[test]
     fn an_untitled_table_keeps_its_size_and_edit_time_in_recently_deleted() {
         let mut w = Window::blank();
         let id = w.rt.state.doc().id.clone();
