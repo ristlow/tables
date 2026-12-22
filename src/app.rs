@@ -195,7 +195,7 @@ impl App {
         &mut self.docs[self.open]
     }
 
-    fn visible(&self, _doc: &Doc) -> bool {
+    pub fn visible(&self, _doc: &Doc) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         return !self.link.places[self.location(&_doc.id)].hidden;
         #[cfg(target_arch = "wasm32")]
@@ -210,7 +210,7 @@ impl App {
         self.docs.iter().position(|d| self.visible(d))
     }
 
-    /// The open table's location may have just been hidden.
+    /// Hiding a location or adding the first visible table can leave the selection hidden.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn show_visible(&mut self, tx: &mut Tx) {
         if !self.has_table()
@@ -381,7 +381,9 @@ impl App {
             use rune::{PopupItem, PopupMenu};
 
             self.sidebar = true;
-            if self.link.visible().count() > 1 {
+            if let Some(i) = self.link.default_location() {
+                self.new_in(i, title, sheet, tx);
+            } else if self.link.visible().next().is_some() {
                 // With more than one drive, let the person choose where the new table goes.
                 let menu = PopupMenu::new().items(
                     self.link
@@ -394,12 +396,7 @@ impl App {
                         s.new_in(i, &title, sheet, tx);
                     }
                 });
-                return;
             }
-            let Some((i, _)) = self.link.visible().next() else {
-                return;
-            };
-            self.new_in(i, title, sheet, tx);
             return;
         }
         self.new_in(0, title, sheet, tx);

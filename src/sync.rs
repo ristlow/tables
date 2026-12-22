@@ -121,6 +121,13 @@ impl Link {
         self.places.iter().enumerate().filter(|(_, p)| !p.hidden)
     }
 
+    /// With this Mac hidden, a new table needs a choice unless only one location is shown.
+    pub fn default_location(&self) -> Option<usize> {
+        let mut places = self.visible();
+        let (i, _) = places.next()?;
+        (i == LOCAL || places.next().is_none()).then_some(i)
+    }
+
     /// Keep drives in discovery order and their folders in the order they were added.
     pub fn groups(&self, include_hidden: bool) -> Vec<Vec<usize>> {
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -1551,6 +1558,40 @@ mod tests {
                 ("GoogleDrive-B".into(), b.join("My Drive")),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_uses_the_only_visible_drive_and_respects_paused_sync() {
+        use crate::agent::call;
+        use serde_json::json;
+
+        let cloud = Shared::new("agent-drive");
+        let mut mac = Mac::new();
+        mac.app.add_drive(cloud.0.clone(), "iCloud Drive".into());
+        mac.app.toggle_visibility(&[LOCAL], &mut mac.tx);
+        let dir = cloud.0.join(FOLDER);
+        let list = call(&mut mac.app, "list_tables", json!({}), &mut mac.tx).unwrap();
+        assert_eq!(list["tables"], json!([]));
+        mac.sync();
+        assert!(!dir.exists());
+
+        let args = json!({"title": "Trip", "rows": [["Train"]]});
+        let made = call(&mut mac.app, "create_table", args, &mut mac.tx).unwrap();
+        let id = made["id"].as_str().unwrap();
+        mac.sync();
+        assert_eq!(scan(&dir).unwrap().len(), 1);
+        mac.restart();
+        assert_eq!(mac.app.location(id), 1);
+        assert!(mac.app.link.places[LOCAL].hidden);
+        std::fs::remove_file(file(&dir, id)).unwrap();
+        mac.sync();
+        let args = json!({"table": id, "start": "B1", "rows": [[15]]});
+        let edit = call(&mut mac.app, "write_cells", args, &mut mac.tx).unwrap();
+        assert_eq!(edit["sync_paused"], true);
+        mac.sync();
+        assert!(mac.app.link.places[1].empty);
+        assert!(scan(&dir).unwrap().is_empty());
     }
 
     #[test]

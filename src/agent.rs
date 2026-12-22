@@ -14,6 +14,7 @@ use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
 };
+use crate::sync::LOCAL;
 
 /// The most cells one read returns.
 const READ_LIMIT: u32 = 5_000;
@@ -72,7 +73,8 @@ pub fn tools() -> Vec<Json> {
     vec![
         tool(
             "list_tables",
-            "List each table's id, name and location, most recently edited first, and which one is on screen.",
+            "List visible locations, even empty ones, and their tables, most recently edited first. \
+             Includes each table's id, name and location, and which one is on screen.",
             true,
             &[],
             json!({}),
@@ -91,11 +93,13 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "create_table",
-            "Make a new table on this Mac, optionally with cells from A1.",
+            "Make a new table, optionally with cells from A1. Defaults to On This Mac. When \
+             that is hidden, use the only visible location or ask which one to use.",
             false,
             &["title"],
             json!({
                 "title": {"type": "string"},
+                "location_id": {"type": "integer", "minimum": 0, "description": "A visible location's id from list_tables."},
                 "rows": rows,
                 "header": {"type": "boolean", "description": "Keep the first row in view and out of sorting. Default: false."},
             }),
@@ -205,6 +209,7 @@ struct Read {
 #[serde(deny_unknown_fields)]
 struct Create {
     title: String,
+    location_id: Option<usize>,
     #[serde(default)]
     rows: Rows,
     #[serde(default)]
@@ -297,11 +302,11 @@ fn from<T: DeserializeOwned>(args: Json) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| e.to_string())
 }
 
-/// The index of a table. Names repeat, so only an id will do.
+/// A location may have been hidden since the agent last listed the tables.
 fn find(app: &App, id: &str) -> Result<usize, String> {
     app.docs
         .iter()
-        .position(|d| d.id == id)
+        .position(|d| d.id == id && app.visible(d))
         .ok_or_else(|| format!("There is no table with the id {id:?}. Call list_tables for ids."))
 }
 
@@ -354,16 +359,27 @@ fn with_results<T>(app: &App, i: usize, f: impl FnOnce(&Sheet, &Calc) -> T) -> T
 }
 
 fn list(app: &App) -> Json {
-    let tables = app.docs.iter().enumerate().map(|(i, d)| {
-        json!({
-            "id": d.id,
-            "title": d.title,
-            "location": app.link.title(app.location(&d.id)),
-            "used": used(&d.sheet).map(|r| r.to_string()),
-            "on_screen": i == app.open && app.has_table(),
-        })
-    });
-    json!({"tables": tables.collect::<Vec<_>>()})
+    let locations = app
+        .link
+        .visible()
+        .map(|(i, p)| json!({"id": i, "name": app.link.title(i), "sync_paused": p.warning()}));
+    let tables = app
+        .docs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| app.visible(d))
+        .map(|(i, d)| {
+            let place = app.location(&d.id);
+            json!({
+                "id": d.id,
+                "title": d.title,
+                "location": app.link.title(place),
+                "location_id": place,
+                "used": used(&d.sheet).map(|r| r.to_string()),
+                "on_screen": i == app.open,
+            })
+        });
+    json!({"locations": locations.collect::<Vec<_>>(), "tables": tables.collect::<Vec<_>>()})
 }
 
 fn read(app: &App, a: Read) -> Reply {
@@ -459,7 +475,12 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) {
 fn report(app: &App, id: &str, wrote: Option<Rect>) -> Reply {
     let i = find(app, id)?;
     Ok(with_results(app, i, |sheet, calc| {
-        let mut out = json!({"id": id, "title": app.docs[i].title});
+        let place = app.location(id);
+        let mut out =
+            json!({"id": id, "title": app.docs[i].title, "location": app.link.title(place)});
+        if app.link.places[place].warning() {
+            out["sync_paused"] = json!(true);
+        }
         if let Some(r) = wrote {
             let results: Map<String, Json> = sheet
                 .filled(r)
@@ -491,14 +512,27 @@ fn report(app: &App, id: &str, wrote: Option<Rect>) -> Reply {
 }
 
 fn create(app: &mut App, a: Create, tx: &mut Tx) -> Reply {
+    let place = match a.location_id {
+        Some(i) if app.link.places.get(i).is_some_and(|p| !p.hidden) => i,
+        Some(_) => return Err("No such location. Call list_tables for locations.".into()),
+        None => app
+            .link
+            .default_location()
+            .ok_or("Call list_tables and ask which location to use, then pass its location_id.")?,
+    };
     let start = Pos::new(0, 0);
     let wrote = block(start, &a.rows)?;
     let mut sheet = Sheet::default();
     sheet.header = a.header;
     enter(&mut sheet, start, &a.rows);
     app.add_doc(a.title.trim(), sheet);
-    app.touched_at(0, tx);
     let id = app.docs[0].id.clone();
+    if place != LOCAL {
+        app.put_in(&id, place);
+        app.save_places();
+    }
+    app.touched_at(0, tx);
+    app.show_visible(tx);
     report(app, &id, wrote)
 }
 
@@ -627,12 +661,8 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
 }
 
 fn open(app: &mut App, a: Open, tx: &mut Tx) -> Reply {
-    let i = find(app, &a.table)?;
+    find(app, &a.table)?;
     not_typing(app, app.open)?;
-    let id = app.docs[i].id.clone();
-    if app.link.places[app.location(&id)].hidden {
-        app.reveal_doc(&id, tx);
-    }
-    app.select_doc(&id, tx);
-    Ok(json!({"id": id}))
+    app.select_doc(&a.table, tx);
+    Ok(json!({"id": a.table}))
 }

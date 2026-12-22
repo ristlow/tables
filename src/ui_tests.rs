@@ -592,6 +592,93 @@ mod agent {
     use super::*;
 
     #[test]
+    fn an_agent_cannot_use_an_old_table_id_while_its_location_is_hidden() {
+        let mut w = Window::open();
+        w.rt.update(|s, tx| {
+            s.add_drive("Example/OneDrive".into(), "OneDrive".into());
+            s.add_folder(1, "Example/OneDrive/Personal".into(), true, tx);
+            s.add_folder(1, "Example/OneDrive/Work".into(), false, tx);
+            s.transfer("budget", 1, false, tx);
+            s.transfer("trip", 2, false, tx);
+            s.fold_drive(1);
+            s.search.text = "no matches".into();
+            s.sidebar = false;
+        });
+        let before = w.agent("list_tables", json!({})).unwrap();
+        assert_eq!(before["tables"].as_array().unwrap().len(), 4);
+        assert!(w.agent("read_table", json!({"table": "budget"})).is_ok());
+
+        w.rt.update(|s, tx| s.toggle_visibility(&[1], tx));
+        let list = w.agent("list_tables", json!({})).unwrap();
+        assert_eq!(list["locations"].as_array().unwrap().len(), 2);
+        assert_eq!(list["tables"].as_array().unwrap().len(), 3);
+        assert!(!list.to_string().contains("Personal"));
+        assert!(!list.to_string().contains("budget"));
+        assert!(w.agent("read_table", json!({"table": "trip"})).is_ok());
+        for (tool, mut args) in [
+            ("read_table", json!({})),
+            ("open_table", json!({})),
+            ("write_cells", json!({"start": "A1", "rows": [[1]]})),
+            ("format_cells", json!({"range": "A1", "bold": true})),
+            ("insert_rows_or_columns", json!({"at": "1"})),
+            ("delete_rows_or_columns", json!({"at": "A"})),
+            ("sort_rows", json!({"column": "A"})),
+            ("update_table", json!({"title": "Changed"})),
+        ] {
+            args["table"] = json!("budget");
+            let error = w.agent(tool, args).unwrap_err();
+            assert!(error.contains("no table"), "{tool}: {error}");
+        }
+        assert!(w.rt.state.link.places[1].hidden);
+        assert_eq!(w.rt.state.doc().id, "trip");
+        w.rt.update(|s, tx| s.toggle_visibility(&[1], tx));
+        let read = w.agent("read_table", json!({"table": "budget"})).unwrap();
+        assert_eq!(read["title"], "Monthly Budget");
+    }
+
+    #[test]
+    fn agents_create_only_in_visible_locations_and_do_not_guess_between_drives() {
+        let mut w = Window::open();
+        w.rt.update(|s, tx| {
+            s.add_drive("Example/OneDrive-A".into(), "OneDrive - A".into());
+            s.add_drive("Example/OneDrive-B".into(), "OneDrive - B".into());
+            s.toggle_visibility(&[0], tx);
+        });
+        let list = w.agent("list_tables", json!({})).unwrap();
+        assert_eq!(list["tables"], json!([]));
+        assert_eq!(list["locations"].as_array().unwrap().len(), 2);
+        let to = &list["locations"][1];
+        assert_eq!(to["name"], "OneDrive - B");
+        assert!(!w.rt.state.link.places[2].watching);
+
+        for args in [
+            json!({"title": "Ambiguous"}),
+            json!({"title": "Hidden", "location_id": 0}),
+            json!({"title": "Unknown", "location_id": 99}),
+        ] {
+            let error = w.agent("create_table", args).unwrap_err();
+            assert!(error.contains("list_tables"));
+        }
+        assert_eq!(w.rt.state.docs.len(), 4);
+        let made = w
+            .agent(
+                "create_table",
+                json!({"title": "Work", "location_id": to["id"]}),
+            )
+            .unwrap();
+        assert_eq!(made["location"], to["name"]);
+        assert!(w.rt.state.link.places[2].watching);
+        assert!(w.rt.state.has_table());
+        assert_eq!(w.rt.state.doc().id, made["id"]);
+        w.agent("open_table", json!({"table": made["id"]})).unwrap();
+        assert_eq!(w.rt.state.doc().title, "Work");
+        assert!(w.rt.state.link.places[0].hidden);
+        w.rt.update(|s, tx| s.toggle_visibility(&[0], tx));
+        let local = w.agent("create_table", json!({"title": "Local"})).unwrap();
+        assert_eq!(local["location"], "On This Mac");
+    }
+
+    #[test]
     fn a_table_it_makes_waits_in_the_list_until_opened() {
         let mut w = Window::blank();
         w.keys("mine");

@@ -1578,7 +1578,7 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
                         .color(t.text),
                 )
                 .child(line(
-                    "Connected apps can create, read, and edit tables in all locations, even hidden ones.".into(),
+                    "Connected apps can create, read, and edit tables in visible locations.".into(),
                     t.muted,
                 )),
         )

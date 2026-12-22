@@ -32,7 +32,9 @@ Tables uses a folder called `Tables` in iCloud Drive. On other drives, you can a
 
 Tables speaks [MCP](https://modelcontextprotocol.io), so an agent can read, create and edit your tables while you watch. Command-Z takes back an agent's edits one step at a time, and agents can't delete a table.
 
-Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGPT, then restart that app. Tables also shows a shortcut in the sidebar when it finds a supported app in Applications. Connected apps can work with tables in every location, including ones hidden in the sidebar.
+Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGPT, then restart that app. Tables also shows a shortcut in the sidebar when it finds a supported app in Applications. Hiding a location stops connected apps from accessing its tables through MCP. Collapsing it leaves access unchanged.
+
+`list_tables` includes visible locations, even empty ones. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
 
 To add Tables to Claude Code:
 
