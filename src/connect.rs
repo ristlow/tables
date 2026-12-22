@@ -11,6 +11,9 @@ use rune::{AppHandle, Image, ImageCache};
 use serde_json::{Map, Value as Json, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+#[cfg(target_os = "macos")]
+use {objc2::rc::Retained, objc2_app_kit::NSRunningApplication, objc2_foundation::NSString};
+
 use crate::app::App;
 
 /// What Tables is called in their lists of servers.
@@ -154,8 +157,6 @@ pub struct Agent {
     pub icon: Option<Image>,
     /// Whether it has Tables, or why that can't be read or changed.
     pub state: Result<bool, String>,
-    /// Changed since Tables opened. The app reads its settings only as it starts.
-    pub changed: bool,
 }
 
 impl Agent {
@@ -173,6 +174,9 @@ pub struct Connect {
     /// This program, as the apps are to start it.
     exe: PathBuf,
     icons: Option<ImageCache>,
+    /// Only instances already open when their settings changed need to quit.
+    #[cfg(target_os = "macos")]
+    restart: Vec<(Kind, Retained<NSRunningApplication>)>,
 }
 
 /// Looks for the apps once the window is up.
@@ -201,7 +205,7 @@ impl Connect {
 
     /// Finds the apps, and whether each has Tables now.
     pub fn look(&mut self) {
-        let before = std::mem::take(&mut self.agents);
+        self.agents.clear();
         for kind in [Kind::Claude, Kind::ChatGpt] {
             let bundle = (self.apps.iter())
                 .map(|dir| dir.join(kind.name()).with_extension("app"))
@@ -215,21 +219,46 @@ impl Connect {
                 icon: (self.icons.as_ref()).map(|c| c.app_icon(bundle, 32.0)),
                 state: read(&kind.settings(&self.home))
                     .and_then(|text| kind.is_connected(&text, &self.exe.to_string_lossy())),
-                changed: before.iter().any(|a| a.kind == kind && a.changed),
             });
         }
     }
 
     /// Adds Tables to an app, or takes it out.
     pub fn set(&mut self, kind: Kind, on: bool) {
+        #[cfg(target_os = "macos")]
+        let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+            &NSString::from_str(kind.bundle_id()),
+        );
         let done = self.write(kind, on);
         self.look();
-        if let Some(agent) = self.agents.iter_mut().find(|a| a.kind == kind) {
-            match done {
-                Ok(()) => agent.changed = true,
-                Err(why) => agent.state = Err(why),
+        if let Err(why) = done {
+            if let Some(agent) = self.agents.iter_mut().find(|a| a.kind == kind) {
+                agent.state = Err(why);
             }
+            return;
         }
+        #[cfg(target_os = "macos")]
+        self.changed(kind, running.to_vec());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn changed(&mut self, kind: Kind, mut running: Vec<Retained<NSRunningApplication>>) {
+        // Switching back before an instance quits restores the settings it started with.
+        for (_, old) in self.restart.extract_if(.., |(k, _)| *k == kind) {
+            running.retain(|app| *app != old);
+        }
+        self.restart
+            .extend(running.into_iter().map(|app| (kind, app)));
+    }
+
+    pub fn needs_restart(&self, _kind: Kind) -> bool {
+        #[cfg(target_os = "macos")]
+        return self
+            .restart
+            .iter()
+            .any(|(k, app)| *k == _kind && !app.isTerminated());
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     fn write(&self, kind: Kind, on: bool) -> Result<(), String> {
@@ -289,6 +318,21 @@ mod tests {
     use super::*;
 
     const EXE: &str = "/Applications/Tables.app/Contents/MacOS/Tables";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn switching_back_cancels_the_restart_for_just_that_app() {
+        let mut connect = Connect::default();
+        connect.changed(Kind::Claude, Vec::new());
+        assert!(!connect.needs_restart(Kind::Claude));
+
+        let running = NSRunningApplication::currentApplication();
+        connect.changed(Kind::Claude, vec![running.clone()]);
+        connect.changed(Kind::ChatGpt, vec![running.clone()]);
+        assert_eq!(connect.restart.len(), 2);
+        connect.changed(Kind::Claude, vec![running.clone()]);
+        assert_eq!(connect.restart, [(Kind::ChatGpt, running)]);
+    }
 
     #[test]
     fn connecting_and_disconnecting_leave_other_settings_as_they_were() {

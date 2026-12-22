@@ -106,7 +106,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         );
         root = root.child(match p {
             #[cfg(unix)]
-            Popover::Agents => agents(app, &t, hair),
+            Popover::Agents => agents(app, &t, hair, cx),
             #[cfg(not(target_arch = "wasm32"))]
             Popover::Sync(i) => sync_panel(app, &t, i),
             Popover::TextColor | Popover::Fill => palette(app, &t, p),
@@ -1563,7 +1563,7 @@ fn sync_panel(app: &App, t: &Theme, i: usize) -> El {
 
 /// The apps that can be given Tables' tools, each with a button to do it.
 #[cfg(unix)]
-fn agents(app: &App, t: &Theme, hair: f32) -> El {
+fn agents(app: &App, t: &Theme, hair: f32, cx: &Cx<App>) -> El {
     let line = |s: String, color: Color| text(s).font(font(12.0, 400.0)).color(color).wrap();
     let mut list = col()
         .w(320.0)
@@ -1594,7 +1594,10 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
         let on = agent.is_connected();
         let (status, ink) = match &agent.state {
             Err(why) => (why.clone(), t.danger),
-            Ok(_) if agent.changed => (format!("Restart {name} to finish"), t.text),
+            Ok(_) if app.connect.needs_restart(kind) => {
+                cx.wake_at_unix(cx.unix_ms() + 1_000);
+                (format!("Restart {name} to finish"), t.text)
+            }
             Ok(true) => ("Connected".into(), t.accent),
             Ok(false) => (kind.about().into(), t.muted),
         };
