@@ -493,8 +493,9 @@ impl App {
     pub fn delete_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
         self.settle(tx);
-        if let Some(i) = self.docs.iter().position(|d| d.id == id) {
-            self.remove_doc(i, tx);
+        if let Some(i) = self.docs.iter().position(|d| d.id == id)
+            && self.remove_doc(i, tx)
+        {
             self.actions.push(Action::Deleted(id.into()));
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
@@ -502,18 +503,29 @@ impl App {
     }
 
     /// Moves the table at `i` to the deleted ones.
-    pub fn remove_doc(&mut self, i: usize, tx: &mut Tx) {
+    pub fn remove_doc(&mut self, i: usize, tx: &mut Tx) -> bool {
+        // A deletion can remove the synced file. Keep a recoverable copy here first.
+        if !store::save(&mut self.prefs, &self.docs[i]) {
+            return false;
+        }
         let was_open = i == self.open;
         let doc = self.docs.remove(i);
         self.deleted.insert(0, Deleted { doc, at: now_ms() });
-        store::save_deleted(&mut self.prefs, &self.deleted);
+        if !store::save_deleted(&mut self.prefs, &self.deleted)
+            || !store::save_ids(&mut self.prefs, &self.docs)
+        {
+            // Prefs also changes its in-memory copy when a write fails.
+            self.docs.insert(i, self.deleted.remove(0).doc);
+            store::save_ids(&mut self.prefs, &self.docs);
+            store::save_deleted(&mut self.prefs, &self.deleted);
+            return false;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = self.deleted[0].doc.id.clone();
             self.release(&id);
             self.save_places();
         }
-        store::save_ids(&mut self.prefs, &self.docs);
         if self.docs.is_empty() {
             self.open = 0;
             self.title = TextEdit::new("");
@@ -532,6 +544,7 @@ impl App {
         } else if i < self.open {
             self.open -= 1;
         }
+        true
     }
 
     /// Puts a deleted table back in the list where its date places it, and opens it.
@@ -541,20 +554,26 @@ impl App {
         };
         self.swipe.close();
         self.settle(tx);
-        self.actions
-            .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
-        let doc = self.deleted.remove(k).doc;
-        store::save_deleted(&mut self.prefs, &self.deleted);
-        if self.deleted.is_empty() {
-            self.showing_deleted = false;
-        }
+        let Deleted { doc, at } = self.deleted.remove(k);
         let i = (self.docs.iter())
             .position(|d| d.modified < doc.modified)
             .unwrap_or(self.docs.len());
         self.docs.insert(i, doc);
+        // If interrupted between writes, load_deleted skips a table already back in the list.
+        if !store::save_ids(&mut self.prefs, &self.docs) {
+            let doc = self.docs.remove(i);
+            self.deleted.insert(k, Deleted { doc, at });
+            store::save_ids(&mut self.prefs, &self.docs);
+            return;
+        }
+        self.actions
+            .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
+        store::save_deleted(&mut self.prefs, &self.deleted);
+        if self.deleted.is_empty() {
+            self.showing_deleted = false;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.reveal_doc(id, tx);
-        store::save_ids(&mut self.prefs, &self.docs);
         #[cfg(not(target_arch = "wasm32"))]
         self.tables_saved();
         self.show(i);
@@ -565,10 +584,13 @@ impl App {
 
     /// Deletes a deleted table for good.
     pub fn purge(&mut self, id: &str, _: &mut Tx) {
+        let Some(k) = self.deleted.iter().position(|d| d.doc.id == id) else {
+            return;
+        };
         self.swipe.close();
         self.actions
             .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
-        self.deleted.retain(|d| d.doc.id != id);
+        self.deleted.remove(k);
         store::remove(&mut self.prefs, id);
         #[cfg(not(target_arch = "wasm32"))]
         {

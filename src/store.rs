@@ -199,7 +199,16 @@ pub struct Deleted {
 /// The deleted tables, which keep their saved copies under the same keys as the others.
 const DELETED: &str = "deleted";
 /// How long a deleted table is kept.
-pub const KEEP_MS: i64 = 30 * 86_400_000;
+pub const KEEP_MS: i64 = 30 * DAY_MS;
+const DAY_MS: i64 = 86_400_000;
+
+impl Deleted {
+    /// Count a partial day as a day, as in Recently Deleted.
+    pub fn days_left(&self, now: i64) -> i64 {
+        let age = now.saturating_sub(self.at).clamp(0, KEEP_MS);
+        (KEEP_MS - age + DAY_MS - 1) / DAY_MS
+    }
+}
 
 /// The deleted tables, newest first. Ones kept their full time are deleted for good.
 pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
@@ -217,7 +226,7 @@ pub fn load_deleted(prefs: &mut Prefs, now: i64) -> Vec<Deleted> {
         let at = at.parse().unwrap_or(now);
         let saved = prefs.get::<String>(&key(id)).and_then(|s| Saved::parse(&s));
         match saved {
-            Some(saved) if now - at < KEEP_MS => {
+            Some(saved) if now.saturating_sub(at) < KEEP_MS => {
                 let (title, modified) = (saved.title.clone(), saved.modified);
                 let doc = Doc::new(id.into(), title, modified, saved.sheet());
                 kept.push(Deleted { doc, at });

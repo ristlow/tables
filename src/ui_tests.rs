@@ -618,6 +618,7 @@ mod agent {
         for (tool, mut args) in [
             ("read_table", json!({})),
             ("open_table", json!({})),
+            ("delete_table", json!({})),
             ("write_cells", json!({"start": "A1", "rows": [[1]]})),
             ("format_cells", json!({"range": "A1", "bold": true})),
             ("insert_rows_or_columns", json!({"at": "1"})),
@@ -634,6 +635,128 @@ mod agent {
         w.rt.update(|s, tx| s.toggle_visibility(&[1], tx));
         let read = w.agent("read_table", json!({"table": "budget"})).unwrap();
         assert_eq!(read["title"], "Monthly Budget");
+    }
+
+    #[test]
+    fn an_agent_can_move_one_table_to_recently_deleted_and_recover_it() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        w.keys("$12\t=A1*2\n");
+        let args = json!({"table": id});
+        let before = w
+            .agent("read_table", json!({"table": id, "styles": true}))
+            .unwrap();
+        let deleted = w.agent("delete_table", args.clone()).unwrap();
+        assert_eq!(deleted["id"], id);
+        assert_eq!(deleted["location"], "On This Mac");
+        assert_eq!(deleted["days_left"], 30);
+        assert_eq!(deleted["deleted_at_ms"], w.rt.state.deleted[0].at);
+        assert!(w.rt.find("recently-deleted").is_some());
+        assert_eq!(
+            w.agent("list_deleted_tables", json!({})).unwrap()["tables"],
+            json!([deleted])
+        );
+        assert!(
+            !w.agent("list_tables", json!({}))
+                .unwrap()
+                .to_string()
+                .contains(&id)
+        );
+        for tool in ["read_table", "delete_table", "purge_table"] {
+            assert!(w.agent(tool, args.clone()).is_err());
+        }
+
+        let restored = w.agent("restore_table", args.clone()).unwrap();
+        assert_eq!(restored["id"], id);
+        assert_eq!(restored["location_id"], 0);
+        assert_eq!(w.rt.state.doc().id, id);
+        assert_eq!(
+            w.agent("read_table", json!({"table": id, "styles": true}))
+                .unwrap(),
+            before
+        );
+        assert_eq!(w.shown("B1"), "$24.00");
+        assert!(w.rt.state.deleted.is_empty());
+        assert!(w.agent("restore_table", args.clone()).is_err());
+
+        w.agent("delete_table", args).unwrap();
+        w.cmd('z');
+        assert_eq!(w.rt.state.doc().id, id);
+        assert!(w.rt.state.deleted.is_empty());
+    }
+
+    #[test]
+    fn an_agent_cannot_recover_hidden_or_expired_tables_even_with_the_id() {
+        let mut w = Window::open();
+        w.rt.update(|s, tx| {
+            s.add_drive("Example/OneDrive".into(), "OneDrive".into());
+            s.transfer("trip", 1, false, tx);
+            s.delete_doc("trip", tx);
+            s.delete_doc("budget", tx);
+        });
+        let list = w.agent("list_deleted_tables", json!({})).unwrap();
+        assert_eq!(list["tables"][0]["id"], "budget");
+        assert_eq!(list["tables"][1]["location"], "OneDrive");
+        w.rt.update(|s, tx| {
+            s.toggle_visibility(&[1], tx);
+            s.deleted[0].at -= store::KEEP_MS;
+        });
+        assert_eq!(
+            w.agent("list_deleted_tables", json!({})).unwrap()["tables"],
+            json!([])
+        );
+        for id in ["trip", "budget", "absent"] {
+            let error = w.agent("restore_table", json!({"table": id})).unwrap_err();
+            assert!(error.contains("list_deleted_tables"));
+        }
+        assert!(w.rt.state.link.places[1].hidden);
+        assert_eq!(w.rt.state.deleted.len(), 2);
+        w.rt.update(|s, tx| s.toggle_visibility(&[1], tx));
+        w.agent("restore_table", json!({"table": "trip"})).unwrap();
+        assert_eq!(w.rt.state.location("trip"), 1);
+    }
+
+    #[test]
+    fn an_agent_leaves_unfinished_entries_and_titles_alone_when_deleting_or_recovering() {
+        let mut w = Window::open();
+        w.rt.update(|s, tx| s.delete_doc("books", tx));
+        w.keys("typing");
+        for (tool, id) in [("delete_table", "trip"), ("restore_table", "books")] {
+            assert!(
+                w.agent(tool, json!({"table": id}))
+                    .unwrap_err()
+                    .contains("typing")
+            );
+        }
+        assert_eq!(w.rt.state.input.text, "typing");
+        w.press(Key::Escape, Mods::NONE);
+        w.rt.update(|s, _| s.title.text = "renaming".into());
+        for (tool, id) in [("delete_table", "budget"), ("restore_table", "books")] {
+            assert!(
+                w.agent(tool, json!({"table": id}))
+                    .unwrap_err()
+                    .contains("renaming")
+            );
+        }
+        assert_eq!(w.rt.state.title.text, "renaming");
+        assert_eq!(w.rt.state.doc().title, "Monthly Budget");
+        assert_eq!(w.rt.state.deleted.len(), 1);
+    }
+
+    #[test]
+    fn an_agent_cannot_delete_or_recover_when_the_store_cannot_be_written() {
+        let mut w = Window::open();
+        w.rt.update(|s, tx| {
+            s.delete_doc("trip", tx);
+            // A regular file cannot hold a preferences directory.
+            s.prefs = Prefs::at(std::env::current_exe().unwrap().join("prefs.json"));
+        });
+        assert!(w.agent("delete_table", json!({"table": "budget"})).is_err());
+        assert!(w.agent("restore_table", json!({"table": "trip"})).is_err());
+        assert_eq!(w.rt.state.doc().id, "budget");
+        assert_eq!(w.rt.state.deleted.len(), 1);
+        assert_eq!(w.rt.state.deleted[0].doc.id, "trip");
+        assert_eq!(w.rt.state.docs.len(), 3);
     }
 
     #[test]
@@ -793,6 +916,16 @@ mod agent {
         let before = w.rt.state.docs.len();
         for (tool, args, says) in [
             ("read_table", json!({"table": "Nope"}), "list_tables"),
+            (
+                "delete_table",
+                json!({"table": id, "permanent": true}),
+                "permanent",
+            ),
+            (
+                "restore_table",
+                json!({"table": id, "location_id": 0}),
+                "location_id",
+            ),
             ("read_table", json!({"table": id, "range": "A1:"}), "range"),
             (
                 "write_cells",

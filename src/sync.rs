@@ -1044,23 +1044,25 @@ impl App {
             return;
         }
         self.settle(tx);
-        let p = &mut self.link.places[i];
-        p.empty = false;
         // A table created while paused was never one of the files that disappeared.
-        let previous = std::mem::take(&mut p.synced);
         if !restore {
+            let p = &self.link.places[i];
             let gone: Vec<_> = p
                 .files
                 .iter()
-                .filter(|(_, file)| previous.contains_key(*file))
+                .filter(|(_, file)| p.synced.contains_key(*file))
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in gone {
-                if let Some(k) = self.docs.iter().position(|d| d.id == id) {
-                    self.remove_doc(k, tx);
+                if let Some(k) = self.docs.iter().position(|d| d.id == id)
+                    && !self.remove_doc(k, tx)
+                {
+                    return;
                 }
             }
         }
+        self.link.places[i].empty = false;
+        self.link.places[i].synced.clear();
         self.save_places();
         self.tables_saved();
         tx.instant();
@@ -1139,8 +1141,10 @@ impl App {
         }
         let there = match change.to {
             To::Remove => {
-                if let Some(k) = self.docs.iter().position(|d| d.id == id) {
-                    self.remove_doc(k, tx);
+                if let Some(k) = self.docs.iter().position(|d| d.id == id)
+                    && !self.remove_doc(k, tx)
+                {
+                    return false;
                 }
                 synced.remove(&name);
                 return true;
@@ -1562,6 +1566,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_agent_recovers_the_last_visible_table_in_its_original_folder_after_restart() {
+        use crate::agent::call;
+        use serde_json::json;
+
+        let cloud = Shared::new("agent-recover");
+        let mut a = Mac::new();
+        let i = a.join(&cloud.0);
+        a.app.transfer("trip", i, false, &mut a.tx);
+        a.app.toggle_visibility(&[LOCAL], &mut a.tx);
+        a.sync();
+        a.set("trip", "latest edit");
+        let args = json!({"table": "trip"});
+        let deleted = call(&mut a.app, "delete_table", args.clone(), &mut a.tx).unwrap();
+        assert_eq!(deleted["location_id"], i);
+        assert!(!a.app.has_table());
+        a.sync();
+        assert!(cloud.files().is_empty());
+        a.restart();
+        let list = call(&mut a.app, "list_deleted_tables", json!({}), &mut a.tx).unwrap();
+        assert_eq!(list["tables"], json!([deleted]));
+        let restored = call(&mut a.app, "restore_table", args, &mut a.tx).unwrap();
+        assert_eq!(restored["location_id"], i);
+        assert_eq!(a.app.doc().id, "trip");
+        a.sync();
+        a.restart();
+        assert!(a.app.link.places[LOCAL].hidden);
+        assert_eq!(a.app.location("trip"), i);
+        assert_eq!(a.cell("trip"), "latest edit");
+        assert!(a.app.deleted.is_empty());
+        assert_eq!(cloud.files(), ["trip.table"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_cannot_restore_over_an_edit_from_another_mac() {
+        use crate::agent::call;
+        use serde_json::json;
+
+        let shared = Shared::new("agent-outlive");
+        let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
+        let args = json!({"table": "trip"});
+        call(&mut a.app, "delete_table", args.clone(), &mut a.tx).unwrap();
+        b.set("trip", "changed elsewhere");
+        a.sync();
+        b.sync();
+        a.sync();
+        assert!(call(&mut a.app, "restore_table", args, &mut a.tx).is_err());
+        assert_eq!(a.cell("trip"), "changed elsewhere");
+        assert!(a.app.deleted.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_agent_uses_the_only_visible_drive_and_respects_paused_sync() {
         use crate::agent::call;
         use serde_json::json;
@@ -1579,6 +1636,8 @@ mod tests {
         let args = json!({"title": "Trip", "rows": [["Train"]]});
         let made = call(&mut mac.app, "create_table", args, &mut mac.tx).unwrap();
         let id = made["id"].as_str().unwrap();
+        mac.app.put_in("books", 1);
+        mac.delete("books");
         mac.sync();
         assert_eq!(scan(&dir).unwrap().len(), 1);
         mac.restart();
@@ -1589,6 +1648,11 @@ mod tests {
         let args = json!({"table": id, "start": "B1", "rows": [[15]]});
         let edit = call(&mut mac.app, "write_cells", args, &mut mac.tx).unwrap();
         assert_eq!(edit["sync_paused"], true);
+        for (tool, table) in [("delete_table", id), ("restore_table", "books")] {
+            let args = json!({"table": table});
+            let error = call(&mut mac.app, tool, args, &mut mac.tx).unwrap_err();
+            assert!(error.contains("warning"));
+        }
         mac.sync();
         assert!(mac.app.link.places[1].empty);
         assert!(scan(&dir).unwrap().is_empty());

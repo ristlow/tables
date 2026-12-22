@@ -1,4 +1,4 @@
-//! What a local agent can do to the tables. Each call is one step a person can undo.
+//! What a local agent can do to the tables in visible locations.
 
 use std::collections::BTreeMap;
 
@@ -7,13 +7,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value as Json, json};
 
-use crate::app::{App, now_serial};
+use crate::app::{App, now_ms, now_serial};
 use crate::edit::tidy;
 use crate::engine::functions::FUNCTIONS;
 use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
 };
+use crate::store::{Deleted, Doc};
 use crate::sync::LOCAL;
 
 /// The most cells one read returns.
@@ -28,8 +29,9 @@ type Reply = Result<Json, String>;
 pub fn instructions() -> String {
     let names: Vec<&str> = FUNCTIONS.iter().map(|f| f.name).collect();
     format!(
-        "Tables is a small spreadsheet app on this computer. Edits appear in its window at once, \
-         and the person can undo each call with Command-Z. Cells are named as in Excel: B2, A1:C9, \
+        "Tables is a small spreadsheet app on this computer. Edits appear in its window at once. \
+         Only delete or restore a table when the person asks. If several match, ask which one. \
+         Cells are named as in Excel: B2, A1:C9, \
          A:A. Use formulas for anything computed, so the table stays live. Right after \
          create_table, call open_table, so the person watches it take shape. The title already \
          shows above the cells, so leave it out of them. There are no charts, merged cells, or formulas \
@@ -70,6 +72,15 @@ pub fn tools() -> Vec<Json> {
             "annotations": {"readOnlyHint": reads, "openWorldHint": false},
         })
     };
+    let mut delete = tool(
+        "delete_table",
+        "Move one table to Recently Deleted for 30 days. This also removes the file from its \
+         synced folder. The person can undo the deletion with Command-Z.",
+        false,
+        &["table"],
+        json!({"table": table}),
+    );
+    delete["annotations"]["destructiveHint"] = json!(true);
     vec![
         tool(
             "list_tables",
@@ -191,6 +202,22 @@ pub fn tools() -> Vec<Json> {
             &["table"],
             json!({"table": table}),
         ),
+        delete,
+        tool(
+            "list_deleted_tables",
+            "List tables in Recently Deleted from visible locations, newest first. Includes \
+             each table's id, title, original location and days left to recover it.",
+            true,
+            &[],
+            json!({}),
+        ),
+        tool(
+            "restore_table",
+            "Recover one table from Recently Deleted to its original location and open it.",
+            false,
+            &["table"],
+            json!({"table": {"type": "string", "description": "The id from list_deleted_tables."}}),
+        ),
     ]
 }
 
@@ -277,7 +304,7 @@ struct Update {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Open {
+struct Table {
     table: String,
 }
 
@@ -294,6 +321,9 @@ pub fn call(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Reply {
         "sort_rows" => sort(app, from(args)?, tx),
         "update_table" => update(app, from(args)?, tx),
         "open_table" => open(app, from(args)?, tx),
+        "delete_table" => delete(app, from(args)?, tx),
+        "list_deleted_tables" => Ok(list_deleted(app)),
+        "restore_table" => restore(app, from(args)?, tx),
         _ => Err(format!("There is no tool named {tool}.")),
     }
 }
@@ -471,16 +501,25 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) {
     }
 }
 
+fn table_info(app: &App, doc: &Doc) -> Json {
+    let place = app.location(&doc.id);
+    let mut out = json!({
+        "id": doc.id,
+        "title": doc.title,
+        "location": app.link.title(place),
+        "location_id": place,
+    });
+    if app.link.places[place].warning() {
+        out["sync_paused"] = json!(true);
+    }
+    out
+}
+
 /// What an agent needs to check an edit: the formulas it wrote, and every error in the table.
 fn report(app: &App, id: &str, wrote: Option<Rect>) -> Reply {
     let i = find(app, id)?;
     Ok(with_results(app, i, |sheet, calc| {
-        let place = app.location(id);
-        let mut out =
-            json!({"id": id, "title": app.docs[i].title, "location": app.link.title(place)});
-        if app.link.places[place].warning() {
-            out["sync_paused"] = json!(true);
-        }
+        let mut out = table_info(app, &app.docs[i]);
         if let Some(r) = wrote {
             let results: Map<String, Json> = sheet
                 .filled(r)
@@ -660,9 +699,66 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
     report(app, &id, None)
 }
 
-fn open(app: &mut App, a: Open, tx: &mut Tx) -> Reply {
+fn open(app: &mut App, a: Table, tx: &mut Tx) -> Reply {
     find(app, &a.table)?;
     not_typing(app, app.open)?;
     app.select_doc(&a.table, tx);
     Ok(json!({"id": a.table}))
+}
+
+/// Recheck the location and the time even for an id the agent already has.
+fn recoverable(app: &App, now: i64) -> impl Iterator<Item = &Deleted> {
+    app.deleted
+        .iter()
+        .filter(move |g| app.visible(&g.doc) && g.days_left(now) > 0)
+}
+
+fn deleted_table(app: &App, g: &Deleted, now: i64) -> Json {
+    let mut out = table_info(app, &g.doc);
+    out["deleted_at_ms"] = json!(g.at);
+    out["days_left"] = json!(g.days_left(now));
+    out
+}
+
+fn list_deleted(app: &App) -> Json {
+    let now = now_ms();
+    let tables = recoverable(app, now).map(|g| deleted_table(app, g, now));
+    json!({"tables": tables.collect::<Vec<_>>()})
+}
+
+/// Both actions can switch the open table, which would commit an unfinished edit.
+fn before_delete_or_restore(app: &App, id: &str) -> Result<(), String> {
+    not_typing(app, app.open)?;
+    if app.has_table() && app.is_renaming() {
+        return Err("The person is renaming a table. Try again shortly.".into());
+    }
+    if app.link.places[app.location(id)].empty {
+        return Err(
+            "The folder is empty. Ask the person to resolve the warning in Tables first.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn delete(app: &mut App, a: Table, tx: &mut Tx) -> Reply {
+    find(app, &a.table)?;
+    before_delete_or_restore(app, &a.table)?;
+    app.delete_doc(&a.table, tx);
+    let g = app
+        .deleted
+        .first()
+        .filter(|g| g.doc.id == a.table)
+        .ok_or("Couldn’t save a copy in Recently Deleted. The table was kept.")?;
+    Ok(deleted_table(app, g, now_ms()))
+}
+
+fn restore(app: &mut App, a: Table, tx: &mut Tx) -> Reply {
+    if !recoverable(app, now_ms()).any(|g| g.doc.id == a.table) {
+        return Err("No such table in Recently Deleted. Call list_deleted_tables for ids.".into());
+    }
+    before_delete_or_restore(app, &a.table)?;
+    app.restore(&a.table, tx);
+    let i = find(app, &a.table)
+        .map_err(|_| "Couldn’t save the table. It’s still in Recently Deleted.")?;
+    Ok(table_info(app, &app.docs[i]))
 }

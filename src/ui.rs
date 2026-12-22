@@ -13,7 +13,7 @@ use crate::edit::Place;
 use crate::engine::tailwind::HUES;
 use crate::engine::{Calc, Cell, Format, HAlign, Pos, Tint, Value, date, value};
 use crate::grid;
-use crate::store::{self, Doc};
+use crate::store::Doc;
 use crate::swipe;
 use crate::theme::{PACE, Theme, font, icons, theme};
 
@@ -246,7 +246,7 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
         let now = now_ms();
         (app.deleted.iter())
             .filter(|g| app.listed().any(|d| d.id == g.doc.id))
-            .map(|g| deleted_entry(app, t, &g.doc, store::KEEP_MS - (now - g.at)))
+            .map(|g| deleted_entry(app, t, &g.doc, g.days_left(now)))
             .collect()
     } else {
         #[cfg(not(target_arch = "wasm32"))]
@@ -864,13 +864,12 @@ fn deleted_head(t: &Theme) -> El {
 }
 
 /// A deleted table in the list, with how long it has left.
-fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
+fn deleted_entry(app: &App, t: &Theme, d: &Doc, days: i64) -> El {
     let title = if d.title.is_empty() {
         "Untitled"
     } else {
         d.title.as_str()
     };
-    let days = (left_ms.max(0) + 86_399_999) / 86_400_000;
     let left = if days == 1 {
         "1 day left".into()
     } else {
@@ -1578,7 +1577,7 @@ fn agents(app: &App, t: &Theme, hair: f32, cx: &Cx<App>) -> El {
                         .color(t.text),
                 )
                 .child(line(
-                    "Connected apps can create, read, and edit tables in visible locations.".into(),
+                    "Connected apps can create, read, edit, delete, and recover tables in visible locations. Deleted tables are kept for 30 days.".into(),
                     t.muted,
                 )),
         )
