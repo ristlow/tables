@@ -558,7 +558,10 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
     } else {
         (format!("new-in-{i}"), format!("count-{i}"))
     };
-    let mut add = button(t, &key, &label).hover_group();
+    let fade = rune::Curve::tween_proportional(0.125 * PACE, rune::Easing::EASE);
+    let mut add = button(t, &key, &label)
+        .hover_group()
+        .hover_motion(fade, fade);
     if parent || place.watching || place.dir.is_none() {
         add = add.child(
             text(count.to_string())

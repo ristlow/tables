@@ -910,6 +910,35 @@ fn deleting_the_last_table_leaves_an_empty_window() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn the_count_fades_into_the_plus_and_reverses_if_the_pointer_leaves() {
+    let mut w = Window::open();
+    let count = |w: &Window| {
+        w.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("count-0"))
+            .unwrap()
+            .opacity
+    };
+    let at = w.rt.find("count-0").unwrap();
+    let away = w.rt.find("place-0").unwrap();
+    assert_eq!(count(&w), 1.0);
+    w.rt.pointer_move(at.0, at.1);
+    w.frames(3);
+    let fading = count(&w);
+    assert!(fading > 0.0 && fading < 1.0);
+    w.rt.pointer_move(away.0, away.1);
+    w.frames(1);
+    assert!(count(&w) > fading && count(&w) < 1.0);
+    w.frames(8);
+    assert_eq!(count(&w), 1.0);
+    w.rt.pointer_move(at.0, at.1);
+    w.frames(10);
+    assert_eq!(count(&w), 0.0);
+    assert_eq!(w.rt.find("count-0"), Some(at));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn the_count_doubles_as_new_table_even_beside_a_sync_warning() {
     let mut w = Window::open();
     w.rt.update(|s, tx| {
