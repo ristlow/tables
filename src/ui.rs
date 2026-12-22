@@ -480,7 +480,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
     // The disclosure arrow borrows the icon's spot, so the name never moves.
     let mut mark = el().key(format!("icon-{key}")).size(24.0, 26.0);
     let symbol = icon(glyph, 16.0).absolute(4.0, 5.0).color(ink);
-    mark = if searching || over {
+    mark = if searching || app.link.dragging {
         mark.child(symbol)
     } else {
         mark.hover_group_pointer()
@@ -525,7 +525,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
                 .grow(1.0)
                 .min_w(0.0),
         );
-    if !searching && !over {
+    if !searching && !app.link.dragging {
         name = name.hover(t.hover).on_press(move |s: &mut App| {
             if parent {
                 s.fold_drive(i);
@@ -570,7 +570,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
             .group_opacity(0.0, 1.0)
             .child(icon(&icons::PLUS, 16.0).color(ink)),
     );
-    let add = if over { add.inert() } else { add };
+    let add = if app.link.dragging { add.inert() } else { add };
     let targets = places.to_vec();
     head = head.child(add.on_press(move |s: &mut App, tx: &mut Tx| {
         if parent {
@@ -600,7 +600,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
                 s.settle(tx);
                 s.popover = Some(Popover::Sync(j));
             });
-        head = head.child(if over {
+        head = head.child(if app.link.dragging {
             warning.inert()
         } else if on {
             warning.fill(t.warning.alpha(0.13))
@@ -610,8 +610,16 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
     }
     if parent {
         let folders = places.to_vec();
+        let destinations = places.to_vec();
         head = head
-            .accepts_payload(|_: &App, payload| payload.downcast_ref::<String>().is_some())
+            .accepts_payload(move |s: &App, payload| {
+                payload.downcast_ref::<String>().is_some_and(|id| {
+                    let from = s.location(id);
+                    destinations
+                        .iter()
+                        .any(|&j| j != from && !s.link.places[j].empty)
+                })
+            })
             .on_payload_hover(move |s: &mut App, hover, tx| {
                 s.link.over = hover.over().then(|| format!("drive-{i}"));
                 tx.instant();
@@ -754,9 +762,18 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
     let e = e
         .drag_payload(d.id.clone())
         .drag_preview_label(title.to_string())
-        .on_payload_drag_end(|s: &mut App, _, _| s.link.over = None);
+        .drag_ghost_offset(10.0, 8.0)
+        .on_payload_drag_start(|s: &mut App, _, tx| {
+            s.link.dragging = true;
+            tx.instant();
+        })
+        .on_payload_drag_end(|s: &mut App, _, tx| {
+            s.link.dragging = false;
+            s.link.over = None;
+            tx.instant();
+        });
     #[cfg(not(target_arch = "wasm32"))]
-    let dropping = app.link.over.is_some();
+    let dropping = app.link.dragging;
     #[cfg(target_arch = "wasm32")]
     let dropping = false;
     let e = if open {

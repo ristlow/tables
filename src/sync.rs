@@ -110,6 +110,8 @@ impl Location {
 
 pub struct Link {
     pub places: Vec<Location>,
+    /// A drag is still in progress over the source or between targets.
+    pub dragging: bool,
     pub over: Option<String>,
     worker: Option<Sender<Msg>>,
 }
@@ -152,6 +154,7 @@ impl Default for Link {
     fn default() -> Self {
         Self {
             places: vec![Location::local()],
+            dragging: false,
             over: None,
             worker: None,
         }

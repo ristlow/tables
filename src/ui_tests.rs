@@ -1094,3 +1094,37 @@ fn the_arrow_shares_the_icon_and_folders_line_up_with_drives() {
     w.frames(20);
     assert_eq!(positions(&w), before);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dragging_over_the_source_is_neither_a_drop_nor_a_new_table() {
+    let mut w = Window::open();
+    w.rt.update(|s, _| {
+        s.add_drive("Example/com~apple~CloudDocs".into(), "iCloud Drive".into());
+    });
+    w.frames(3);
+    let from = w.rt.find("table-budget").unwrap();
+    let source = w.rt.find("new-in-0").unwrap();
+    let other = w.rt.find("new-in-1").unwrap();
+    w.rt.pointer_down(from.0, from.1);
+    w.rt.pointer_move(from.0, from.1 + 16.0);
+    w.frames(5);
+    w.rt.pointer_move(source.0, source.1);
+    w.frames(5);
+    assert!(w.rt.state.link.dragging);
+    assert!(w.rt.state.link.over.is_none());
+    w.rt.pointer_move(other.0, other.1);
+    w.frames(5);
+    assert_eq!(w.rt.state.link.over.as_deref(), Some("place-1"));
+    w.rt.pointer_move(source.0, source.1);
+    w.frames(5);
+    assert!(w.rt.state.link.dragging);
+    assert!(w.rt.state.link.over.is_none());
+    w.rt.pointer_up(source.0, source.1);
+    w.frames(20);
+    assert!(!w.rt.state.link.dragging);
+    assert_eq!(w.rt.state.docs.len(), 4);
+    assert_eq!(w.rt.state.location("budget"), 0);
+    w.click("new-in-0");
+    assert_eq!(w.rt.state.docs.len(), 5);
+}
