@@ -30,14 +30,16 @@ use rune::{AppSpec, Titlebar, Tx};
 #[cfg(not(target_arch = "wasm32"))]
 use rune::{MenuItem, Shortcut};
 
+const FAMILIES: (&str, &str) = if cfg!(target_os = "macos") {
+    ("system-ui", "ui-monospace")
+} else {
+    ("Inter", "ui-monospace")
+};
+
 fn spec(init: fn() -> App) -> AppSpec<App> {
     AppSpec {
         min_size: Some((720.0, 420.0)),
-        families: if cfg!(target_os = "macos") {
-            ("system-ui", "ui-monospace")
-        } else {
-            ("Inter", "ui-monospace")
-        },
+        families: FAMILIES,
         poll: Some(App::poll),
         on_key: Some(App::key),
         ..AppSpec::new("Tables", (1180.0, 760.0), init, ui::view)

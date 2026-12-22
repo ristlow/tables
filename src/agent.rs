@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use rune::Tx;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use rune::{LocalTime, Tx};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value as Json, json};
@@ -14,6 +15,7 @@ use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
 };
+use crate::grid::screenshot::Screenshot;
 use crate::store::{Deleted, Doc};
 use crate::sync::LOCAL;
 
@@ -59,6 +61,28 @@ pub fn tools() -> Vec<Json> {
             ),
         })
     };
+    let style = json!({
+        "range": {"type": "string", "description": "A1:D1, B:B for a column's cells in use, or several ranges separated by commas."},
+        "bold": {"type": "boolean"},
+        "italic": {"type": "boolean"},
+        "align": {"enum": ["Left", "Center", "Right", null]},
+        "color": tint("Text"),
+        "fill": tint("Background"),
+        "format": {"enum": ["Auto", "Number", "Currency", "Percent", "Date", "Text"]},
+        "decimals": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
+    });
+    let mut formatting = style.clone();
+    formatting["table"] = table.clone();
+    formatting["formats"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "type": "object",
+            "properties": style,
+            "required": ["range"],
+            "additionalProperties": false,
+        },
+    });
     let tool = |name: &str, about: &str, reads: bool, required: &[&str], properties: Json| {
         json!({
             "name": name,
@@ -85,7 +109,7 @@ pub fn tools() -> Vec<Json> {
         tool(
             "list_tables",
             "List visible locations, even empty ones, and their tables, most recently edited first. \
-             Includes each table's id, name and location, and which one is on screen.",
+             Includes each table's id, name, location, last edit time and which one is on screen.",
             true,
             &[],
             json!({}),
@@ -100,6 +124,18 @@ pub fn tools() -> Vec<Json> {
                 "table": table,
                 "range": {"type": "string", "description": "Such as A1:D20. Default: every cell in use."},
                 "styles": {"type": "boolean", "description": "Also return formatting. Default: false."},
+            }),
+        ),
+        tool(
+            "screenshot_table",
+            "See a table's rendered cells as a PNG to check column widths, cut-off text and \
+             formatting. Leaves the window alone. Large ranges show the top left portion. \
+             Check the returned range and request another range to see more.",
+            true,
+            &["table"],
+            json!({
+                "table": table,
+                "range": {"type": "string", "description": "A rectangle such as A1:D20. Defaults to the cells in use."},
             }),
         ),
         tool(
@@ -129,24 +165,17 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "format_cells",
-            "Change how cells look. Only the properties given change; null clears one.",
+            "Give a range and style, or pass formats, a list of ranges each with its own style. \
+             Formats apply in order as one undoable edit. Only the properties given change. \
+             Use null to clear a color, fill, alignment or decimal setting.",
             false,
-            &["table", "range"],
-            json!({
-                "table": table,
-                "range": {"type": "string", "description": "Such as A1:D1, or B:B for a column's cells in use. Separate several with commas, such as A2:D2,A4:D4,A6:D6, to format them all in one step."},
-                "bold": {"type": "boolean"},
-                "italic": {"type": "boolean"},
-                "align": {"enum": ["Left", "Center", "Right", null]},
-                "color": tint("Text"),
-                "fill": tint("Background"),
-                "format": {"enum": ["Auto", "Number", "Currency", "Percent", "Date", "Text"]},
-                "decimals": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
-            }),
+            &["table"],
+            formatting,
         ),
         tool(
             "insert_rows_or_columns",
-            "Insert empty rows or columns. Formulas follow the cells they name.",
+            "Insert empty rows or columns. Returns the inserted range, such as 3:4 or B:D. \
+             Formulas follow the cells they name.",
             false,
             &["table", "at"],
             json!({
@@ -157,8 +186,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "delete_rows_or_columns",
-            "Delete whole rows or columns with everything in them. Formulas follow the cells they \
-             name.",
+            "Delete whole rows or columns with everything in them. Returns the deleted range, \
+             such as 3:4 or B:D. Formulas follow the cells they name.",
             false,
             &["table", "at"],
             json!({
@@ -206,7 +235,8 @@ pub fn tools() -> Vec<Json> {
         tool(
             "list_deleted_tables",
             "List tables in Recently Deleted from visible locations, newest first. Includes \
-             each table's id, title, original location and days left to recover it.",
+             each table's id, title, original location, used range, edit and deletion times, \
+             and days left to recover it.",
             true,
             &[],
             json!({}),
@@ -234,6 +264,13 @@ struct Read {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Capture {
+    table: String,
+    range: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Create {
     title: String,
     location_id: Option<usize>,
@@ -252,9 +289,15 @@ struct Write {
 }
 
 #[derive(Deserialize)]
+struct Formatting {
+    table: String,
+    #[serde(flatten)]
+    fields: Map<String, Json>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Restyle {
-    table: String,
     range: String,
     bold: Option<bool>,
     italic: Option<bool>,
@@ -308,11 +351,38 @@ struct Table {
     table: String,
 }
 
-/// Runs one tool.
+/// The window gathers the cells. The thread taking calls draws the image.
+pub enum Response {
+    Data(Json),
+    Image(Screenshot),
+}
+
+impl Response {
+    pub fn finish(self) -> Reply {
+        match self {
+            Self::Data(data) => Ok(data),
+            Self::Image(shot) => {
+                let mut out = json!({"range": shot.range.to_string()});
+                if shot.requested != shot.range {
+                    out["requested"] = json!(shot.requested.to_string());
+                }
+                out["png"] = Json::String(BASE64_STANDARD.encode(shot.png()?));
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn call(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Reply {
-    match tool {
+    prepare(app, tool, args, tx)?.finish()
+}
+
+pub fn prepare(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Result<Response, String> {
+    let data = match tool {
         "list_tables" => Ok(list(app)),
         "read_table" => read(app, from(args)?),
+        "screenshot_table" => return screenshot(app, from(args)?).map(Response::Image),
         "create_table" => create(app, from(args)?, tx),
         "write_cells" => write(app, from(args)?, tx),
         "format_cells" => format(app, from(args)?, tx),
@@ -325,7 +395,8 @@ pub fn call(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Reply {
         "list_deleted_tables" => Ok(list_deleted(app)),
         "restore_table" => restore(app, from(args)?, tx),
         _ => Err(format!("There is no tool named {tool}.")),
-    }
+    }?;
+    Ok(Response::Data(data))
 }
 
 fn from<T: DeserializeOwned>(args: Json) -> Result<T, String> {
@@ -388,6 +459,28 @@ fn with_results<T>(app: &App, i: usize, f: impl FnOnce(&Sheet, &Calc) -> T) -> T
     f(sheet, &calc)
 }
 
+/// ISO 8601 in UTC, preserving the precision of the saved time.
+fn timestamp(ms: i64) -> String {
+    let t = LocalTime::at_offset(ms, 0);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        t.year,
+        t.month,
+        t.day,
+        t.hour,
+        t.minute,
+        t.second,
+        ms.rem_euclid(1_000)
+    )
+}
+
+fn listing(app: &App, doc: &Doc) -> Json {
+    let mut out = table_info(app, doc);
+    out["used"] = json!(used(&doc.sheet).map(|r| r.to_string()));
+    out["modified_at"] = json!(timestamp(doc.modified));
+    out
+}
+
 fn list(app: &App) -> Json {
     let locations = app
         .link
@@ -399,17 +492,26 @@ fn list(app: &App) -> Json {
         .enumerate()
         .filter(|(_, d)| app.visible(d))
         .map(|(i, d)| {
-            let place = app.location(&d.id);
-            json!({
-                "id": d.id,
-                "title": d.title,
-                "location": app.link.title(place),
-                "location_id": place,
-                "used": used(&d.sheet).map(|r| r.to_string()),
-                "on_screen": i == app.open,
-            })
+            let mut out = listing(app, d);
+            out["on_screen"] = json!(i == app.open);
+            out
         });
     json!({"locations": locations.collect::<Vec<_>>(), "tables": tables.collect::<Vec<_>>()})
+}
+
+fn screenshot(app: &App, a: Capture) -> Result<Screenshot, String> {
+    let i = find(app, &a.table)?;
+    let asked = a.range.as_deref().map(rect).transpose()?;
+    Ok(with_results(app, i, |sheet, calc| {
+        let range = asked
+            .or_else(|| used(sheet))
+            .unwrap_or(Rect::cell(Pos::new(0, 0)));
+        let mut shot = Screenshot::new(sheet, calc, range, app.dark.get());
+        if asked.is_none() {
+            shot.include_overflow(sheet);
+        }
+        shot
+    }))
 }
 
 fn read(app: &App, a: Read) -> Reply {
@@ -584,32 +686,38 @@ fn write(app: &mut App, a: Write, tx: &mut Tx) -> Reply {
     report(app, &id, wrote)
 }
 
-fn format(app: &mut App, a: Restyle, tx: &mut Tx) -> Reply {
-    let i = find(app, &a.table)?;
+fn format(app: &mut App, a: Formatting, tx: &mut Tx) -> Reply {
+    let Formatting { table, mut fields } = a;
+    let i = find(app, &table)?;
+    let formats: Vec<Restyle> = match fields.remove("formats") {
+        Some(list) if fields.is_empty() => from(list)?,
+        Some(_) => return Err("Put each range and its style inside formats.".into()),
+        None => vec![from(Json::Object(fields))?],
+    };
+    if formats.is_empty() {
+        return Err("Give at least one range to format.".into());
+    }
+
+    // Check the whole request against the original sheet before making a single undo step.
     let sheet = &app.docs[i].sheet;
-    let rects = a
-        .range
-        .split(',')
-        .map(|range| Ok(sheet.trim(rect(range.trim())?)))
-        .collect::<Result<Vec<_>, String>>()?;
-    let u = used(sheet);
-    let new: u64 = rects
-        .iter()
-        .filter(|r| !u.is_some_and(|u| u.contains(r.max)))
-        .map(|r| u64::from(r.cols()) * u64::from(r.rows()))
-        .sum();
-    if new > FORMAT_LIMIT {
-        return Err(format!(
-            "{} is too many cells to format at once.",
-            a.range.trim()
-        ));
+    let mut new = 0;
+    let mut edits = Vec::new();
+    for style in &formats {
+        if style.decimals.flatten().is_some_and(|d| d > 10) {
+            return Err("decimals goes up to 10.".into());
+        }
+        for range in style.range.split(',') {
+            let r = sheet.trim(rect(range.trim())?);
+            // A distant cell doesn't make all the empty cells before it free to format.
+            new += u64::from(r.cols()) * u64::from(r.rows()) - sheet.filled(r).len() as u64;
+            if new > FORMAT_LIMIT {
+                return Err("That is too many cells to format at once.".into());
+            }
+            edits.push((r, style));
+        }
     }
-    if a.decimals.flatten().is_some_and(|d| d > 10) {
-        return Err("decimals goes up to 10.".into());
-    }
-    let id = app.docs[i].id.clone();
     app.change_at(i, tx, |s| {
-        for &r in &rects {
+        for (r, a) in edits {
             s.restyle(r, |st| {
                 st.bold = a.bold.unwrap_or(st.bold);
                 st.italic = a.italic.unwrap_or(st.italic);
@@ -624,7 +732,7 @@ fn format(app: &mut App, a: Restyle, tx: &mut Tx) -> Reply {
             })
         }
     });
-    report(app, &id, None)
+    report(app, &table, None)
 }
 
 fn lines(app: &mut App, a: Lines, delete: bool, tx: &mut Tx) -> Reply {
@@ -637,16 +745,30 @@ fn lines(app: &mut App, a: Lines, delete: bool, tx: &mut Tx) -> Reply {
         None => (true, column(&a.at)?),
     };
     let max = if cols { MAX_COLS } else { MAX_ROWS };
-    let count = a.count.unwrap_or(1).min(max);
+    let count = a.count.unwrap_or(1);
+    if !(1..=max - at).contains(&count) {
+        return Err(format!(
+            "At {}, count must be between 1 and {}.",
+            a.at,
+            max - at
+        ));
+    }
     let in_use = app.docs[i].sheet.used();
     let in_use = if cols { in_use.0 } else { in_use.1 };
     if !delete && in_use + count > max {
         return Err("That would push cells off the end of the table.".into());
     }
+    let range = if cols {
+        format!("{}:{}", col_name(at), col_name(at + count - 1))
+    } else {
+        format!("{}:{}", at + 1, at + count)
+    };
     let count = i64::from(count) * if delete { -1 } else { 1 };
     let id = app.docs[i].id.clone();
     app.change_at(i, tx, |s| s.splice(Splice { cols, at, count }));
-    report(app, &id, None)
+    let mut out = report(app, &id, None)?;
+    out["range"] = json!(range);
+    Ok(out)
 }
 
 fn sort(app: &mut App, a: Sort, tx: &mut Tx) -> Reply {
@@ -714,7 +836,8 @@ fn recoverable(app: &App, now: i64) -> impl Iterator<Item = &Deleted> {
 }
 
 fn deleted_table(app: &App, g: &Deleted, now: i64) -> Json {
-    let mut out = table_info(app, &g.doc);
+    let mut out = listing(app, &g.doc);
+    out["deleted_at"] = json!(timestamp(g.at));
     out["deleted_at_ms"] = json!(g.at);
     out["days_left"] = json!(g.days_left(now));
     out

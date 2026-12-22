@@ -71,11 +71,12 @@ fn answer(app: &AppHandle<App>, mut stream: UnixStream) -> io::Result<()> {
     let (name, args): (String, Value) = serde_json::from_str(&line)?;
     let (send, reply) = mpsc::channel();
     app.update(move |app, tx| {
-        send.send(agent::call(app, &name, args, tx)).ok();
+        send.send(agent::prepare(app, &name, args, tx)).ok();
     });
     let reply = reply
         .recv_timeout(ANSWER)
-        .unwrap_or_else(|_| Err("Tables is busy, perhaps with a dialog open.".into()));
+        .unwrap_or_else(|_| Err("Tables is busy, perhaps with a dialog open.".into()))
+        .and_then(agent::Response::finish);
     writeln!(stream, "{}", json!(reply))
 }
 
@@ -149,11 +150,7 @@ fn respond(request: &Value) -> Option<Value> {
                 Value::Null => json!({}),
                 args => args.clone(),
             };
-            let (text, failed) = match forward(name, &args) {
-                Ok(v) => (v.to_string(), false),
-                Err(e) => (e, true),
-            };
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
+            tool_result(name, forward(name, &args))
         }
         method => return Some(failure(id, -32601, &format!("Unknown method: {method}"))),
     };
@@ -162,6 +159,26 @@ fn respond(request: &Value) -> Option<Value> {
         result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": info});
     }
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// Images are a separate MCP content block, so a client can display them alongside the range.
+fn tool_result(name: &str, reply: Result<Value, String>) -> Value {
+    let (text, failed, image) = match reply {
+        Ok(mut data) => {
+            let image = if name == "screenshot_table" {
+                data.as_object_mut().and_then(|d| d.remove("png"))
+            } else {
+                None
+            };
+            (data.to_string(), false, image)
+        }
+        Err(e) => (e, true, None),
+    };
+    let mut content = vec![json!({"type": "text", "text": text})];
+    if let Some(data) = image {
+        content.push(json!({"type": "image", "mimeType": "image/png", "data": data}));
+    }
+    json!({"content": content, "isError": failed})
 }
 
 /// Has the app run a tool.

@@ -17,6 +17,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "22b484a2f18bfcabee83166f44f3e084381db019", features = ["native-file-dialog"] }
 toml_edit = "0.25"
 
+[target.'cfg(unix)'.dependencies]
+base64 = "0.22"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSControl", "NSPathControl", "NSPathControlItem", "NSResponder", "NSRunningApplication", "NSView"] }

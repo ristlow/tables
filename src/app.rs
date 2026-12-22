@@ -103,6 +103,9 @@ pub struct App {
     /// The rows and columns currently drawn.
     pub band: Band,
     pub prefs: Prefs,
+    /// The window's last appearance, for drawing the same grid for an agent.
+    #[cfg(unix)]
+    pub dark: StdCell<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub link: crate::sync::Link,
     #[cfg(unix)]
@@ -164,6 +167,8 @@ impl App {
             viewport: [0.0, 0.0, 900.0, 700.0],
             band: Band::default(),
             prefs,
+            #[cfg(unix)]
+            dark: StdCell::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             link: Default::default(),
             #[cfg(unix)]

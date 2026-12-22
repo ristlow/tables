@@ -617,6 +617,7 @@ mod agent {
         assert!(w.agent("read_table", json!({"table": "trip"})).is_ok());
         for (tool, mut args) in [
             ("read_table", json!({})),
+            ("screenshot_table", json!({})),
             ("open_table", json!({})),
             ("delete_table", json!({})),
             ("write_cells", json!({"start": "A1", "rows": [[1]]})),
@@ -662,7 +663,12 @@ mod agent {
                 .to_string()
                 .contains(&id)
         );
-        for tool in ["read_table", "delete_table", "purge_table"] {
+        for tool in [
+            "read_table",
+            "screenshot_table",
+            "delete_table",
+            "purge_table",
+        ] {
             assert!(w.agent(tool, args.clone()).is_err());
         }
 
@@ -873,6 +879,122 @@ mod agent {
     }
 
     #[test]
+    fn a_batch_of_styles_is_checked_and_undone_as_one_edit() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let formats = json!([
+            {"range": "A1:B1,A3:B3", "bold": true, "fill": "Green"},
+            {"range": "B1:B3", "format": "Currency", "decimals": 0},
+            {"range": "B1", "fill": null, "italic": true},
+            {"range": "A2", "align": "Center"},
+            {"range": "A1", "color": "Purple"},
+            {"range": "A3:B3", "fill": "Blue"}
+        ]);
+        w.agent("format_cells", json!({"table": id, "formats": formats}))
+            .unwrap();
+        let s = w.rt.state.sheet();
+        assert!(s.style(pos("B1")).bold && s.style(pos("B1")).italic);
+        assert!(s.style(pos("B1")).fill.is_none());
+        assert_eq!(s.style(pos("B1")).decimals, Some(0));
+        assert_eq!(s.style(pos("B3")).fill.unwrap().name(), "Blue");
+        assert_eq!(w.rt.state.doc().undo.len(), 1);
+        w.cmd('z');
+        assert!(w.rt.state.sheet().cells().is_empty());
+
+        for bad in [
+            json!([]),
+            json!([{"range":"A1","bold":true}, {"range":"oops","bold":true}]),
+            json!([{"range":"A1","bold":true}, {"range":"A2","decimals":11}]),
+            json!([{"range":"A1","bold":true}, {"range":"A2","bord":true}]),
+            json!([{"range":"A2:A10002","bold":true}, {"range":"B2:B10001","italic":true}]),
+        ] {
+            assert!(
+                w.agent("format_cells", json!({"table": id, "formats": bad}))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        let mixed = json!({"table": id, "range":"A1", "formats":formats});
+        assert!(w.agent("format_cells", mixed).is_err());
+        assert!(w.rt.state.sheet().cells().is_empty());
+        assert!(w.rt.state.doc().undo.is_empty());
+    }
+
+    #[test]
+    fn an_untitled_table_keeps_its_size_and_edit_time_in_recently_deleted() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        w.keys("private");
+        w.press(Key::Enter, Mods::NONE);
+        w.rt.update(|s, _| s.doc_mut().modified = 1_709_208_045_006);
+        let live = w.agent("list_tables", json!({})).unwrap();
+        assert_eq!(live["tables"][0]["modified_at"], "2024-02-29T12:00:45.006Z");
+        w.agent("delete_table", json!({"table": id})).unwrap();
+        w.rt.update(|s, _| s.deleted[0].at = crate::app::now_ms().div_euclid(1_000) * 1_000 + 7);
+        let list = w.agent("list_deleted_tables", json!({})).unwrap();
+        let entry = &list["tables"][0];
+        assert_eq!(entry["modified_at"], live["tables"][0]["modified_at"]);
+        assert!(entry["deleted_at"].as_str().unwrap().ends_with(".007Z"));
+        assert_eq!(entry["used"], "A1");
+        assert!(!list.to_string().contains("private"));
+    }
+
+    #[test]
+    fn a_screenshot_draws_only_the_requested_cells_and_leaves_the_window_alone() {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+        let mut w = Window::blank();
+        let open = w.rt.state.doc().id.clone();
+        w.keys("unfinished");
+        let made = w
+            .agent(
+                "create_table",
+                json!({
+                    "title": "Off screen", "rows": [["Outside", "=2*3", "also outside"]]
+                }),
+            )
+            .unwrap();
+        let id = &made["id"];
+        w.agent("update_table", json!({"table": id, "widths": {"B": 85}}))
+            .unwrap();
+        let args = json!({"table": id, "range": "B1"});
+        let first = w.agent("screenshot_table", args.clone()).unwrap();
+        let png = BASE64_STANDARD
+            .decode(first["png"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        // The row and column headings plus one 85 x 26 point cell, at 2x.
+        assert_eq!(&png[16..20], &258_u32.to_be_bytes());
+        assert_eq!(&png[20..24], &100_u32.to_be_bytes());
+        assert_eq!(first["range"], "B1");
+        w.agent(
+            "write_cells",
+            json!({"table": id, "start": "A1", "rows": [["Elsewhere"]]}),
+        )
+        .unwrap();
+        assert_eq!(w.agent("screenshot_table", args.clone()).unwrap(), first);
+        w.agent(
+            "format_cells",
+            json!({"table": id, "range": "B1", "fill":"Blue"}),
+        )
+        .unwrap();
+        assert_ne!(
+            w.agent("screenshot_table", args).unwrap()["png"],
+            first["png"]
+        );
+        let large = w
+            .agent(
+                "screenshot_table",
+                json!({"table": id, "range": "B3:ZZ100000"}),
+            )
+            .unwrap();
+        assert_eq!(large["requested"], "B3:ZZ100000");
+        assert_eq!(large["range"], "B3:L34");
+        assert_eq!(w.rt.state.doc().id, open);
+        assert_eq!(w.rt.state.input.text, "unfinished");
+    }
+
+    #[test]
     fn sorting_by_item_keeps_the_sum_of_every_item() {
         let mut w = Window::open();
         let made = w
@@ -935,11 +1057,24 @@ mod agent {
             .unwrap();
         assert_eq!((w.input("A1"), w.input("A3")), ("1", "3"));
         assert_eq!(w.input("C3"), "x");
-        w.agent("insert_rows_or_columns", insert).unwrap();
+        let inserted = w.agent("insert_rows_or_columns", insert).unwrap();
+        assert_eq!(inserted["range"], "1:2");
         assert_eq!(w.input("A6"), "=SUM(A3:A5)");
-        w.agent("delete_rows_or_columns", json!({"table": id, "at": "B"}))
+        let deleted = w
+            .agent("delete_rows_or_columns", json!({"table": id, "at": "B"}))
             .unwrap();
+        assert_eq!(deleted["range"], "B:B");
         assert_eq!(w.input("B5"), "x");
+        let more = json!({"table": id, "at":"Z", "count":3});
+        assert_eq!(
+            w.agent("insert_rows_or_columns", more).unwrap()["range"],
+            "Z:AB"
+        );
+        let rows = json!({"table": id, "at":"2", "count":3});
+        assert_eq!(
+            w.agent("delete_rows_or_columns", rows).unwrap()["range"],
+            "2:4"
+        );
     }
 
     #[test]
@@ -949,6 +1084,16 @@ mod agent {
         let before = w.rt.state.docs.len();
         for (tool, args, says) in [
             ("read_table", json!({"table": "Nope"}), "list_tables"),
+            (
+                "insert_rows_or_columns",
+                json!({"table": id, "at":"ZZ", "count":2}),
+                "count",
+            ),
+            (
+                "delete_rows_or_columns",
+                json!({"table": id, "at":"1", "count":0}),
+                "count",
+            ),
             (
                 "delete_table",
                 json!({"table": id, "permanent": true}),

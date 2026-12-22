@@ -34,9 +34,25 @@ Tables speaks [MCP](https://modelcontextprotocol.io), so an agent can read, crea
 
 Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGPT, then restart that app. Tables also shows a shortcut in the sidebar when it finds a supported app in Applications. Hiding a location stops connected apps from accessing its tables through MCP. Collapsing it leaves access unchanged.
 
-`list_tables` includes visible locations, even empty ones. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
+`list_tables` includes visible locations, even empty ones, and each table’s last edit time. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
 
-`delete_table` moves one table to Recently Deleted for 30 days. For a synced table, this also removes the file from the drive. `list_deleted_tables` shows recoverable tables in visible locations and how many days each has left. `restore_table` puts one back in its original location. Only you can delete a table permanently before the 30 days are up, from Recently Deleted in Tables.
+`format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. Command-Z undoes the batch in one step.
+
+```json
+{
+  "table": "budget",
+  "formats": [
+    { "range": "A1:D1", "bold": true, "fill": "Green" },
+    { "range": "B2:D8", "format": "Currency" }
+  ]
+}
+```
+
+`screenshot_table` returns a PNG of the grid so an agent can check the layout. It draws the saved entries and any committed edits without capturing the screen or switching tables. Pass a `range` to see a particular area. A large table comes back a section at a time, with the range shown in the image.
+
+`sort_rows` leaves the header and closing total in place when it chooses the range. Pass an explicit range for a different selection. Inserting or deleting rows or columns returns the affected `range`, such as `3:4` or `B:D`.
+
+`delete_table` moves one table to Recently Deleted for 30 days. For a synced table, this also removes the file from the drive. `list_deleted_tables` shows the used range, last edit, deletion time and days left for each recoverable table in a visible location. Times are in UTC. `restore_table` puts one back in its original location. Only you can delete a table permanently before the 30 days are up, from Recently Deleted in Tables.
 
 To add Tables to Claude Code:
 

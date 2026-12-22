@@ -27,6 +27,8 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     // Presses in the toolbar leave the keyboard with the grid.
     cx.keyboard_focus_only();
     let dark = cx.system_dark();
+    #[cfg(unix)]
+    app.dark.set(dark);
     let t = theme(dark);
     let mut kit = Kit::neutral(dark);
     kit.c.bg_accent = t.accent;

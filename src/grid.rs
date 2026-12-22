@@ -11,8 +11,11 @@ use rune_kit::{Kit, ScrollBar};
 use crate::actions;
 use crate::app::{App, Hold};
 use crate::edit::Place;
-use crate::engine::{Format, HAlign, Pos, Rect, Sheet, Value, col_name, parse, value};
+use crate::engine::{Calc, Format, HAlign, Pos, Rect, Sheet, Style, Value, col_name, parse, value};
 use crate::theme::{Theme, cell_font, font, text_width};
+
+#[cfg(unix)]
+pub mod screenshot;
 
 pub const ROW_H: f32 = 26.0;
 /// The strip of column letters.
@@ -449,7 +452,7 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
                 );
             }
             if !cell.input.is_empty() && editing != Some(*p) {
-                texts.push(cell_text(app, t, *p, x, y, w));
+                texts.push(CellText::new(sheet, &app.calc, editing, *p, x).view(t, y));
             }
         }
         x += w;
@@ -468,14 +471,10 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
                 .map(|c| Pos::new(c, row))
                 .find(|p| !sheet.input(*p).is_empty())
         {
-            texts.push(cell_text(
-                app,
-                t,
-                p,
-                col_x(sheet, p.col),
-                layer.y(row),
-                sheet.width(p.col),
-            ));
+            texts.push(
+                CellText::new(sheet, &app.calc, editing, p, col_x(sheet, p.col))
+                    .view(t, layer.y(row)),
+            );
         }
     }
     out.extend(texts);
@@ -488,73 +487,108 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     out
 }
 
-fn cell_text(app: &App, t: &Theme, p: Pos, x: f32, y: f32, w: f32) -> El {
-    let sheet = app.sheet();
-    let style = sheet.style(p);
-    let computed = app.calc.values().get(&p);
-    let value = computed.map_or(&Value::Empty, |c| &c.value);
-    let mut shown = app.calc.display(sheet, p);
-    let align = style.align.unwrap_or(match value {
-        Value::Num(_) => HAlign::Right,
-        Value::Bool(_) | Value::Err(_) => HAlign::Center,
-        _ => HAlign::Left,
-    });
-    let need = text_width(&shown, style.bold);
-    let room = w - 2.0 * PAD;
-    let (mut x, mut w) = (x, w);
-    if let Value::Num(n) = value {
-        if need > room {
-            shown = squeeze(
-                *n,
-                computed.map_or(Format::Auto, |c| c.format),
-                style.decimals,
-                room,
-                style.bold,
-            );
-        }
-    } else if need > room && align != HAlign::Center {
-        // Text runs on over empty neighbours.
-        let free = |c: u32| {
-            let q = Pos::new(c, p.row);
-            sheet.input(q).is_empty() && app.editing.as_ref().is_none_or(|e| e.pos != q)
-        };
-        let mut c = p.col;
-        while need > w - 2.0 * PAD {
-            if align == HAlign::Right {
-                if c == 0 || !free(c - 1) {
-                    break;
-                }
-                c -= 1;
-                x -= sheet.width(c);
-            } else {
-                c += 1;
-                if c >= sheet.cols() || !free(c) {
-                    break;
-                }
+/// The same text, alignment and room to spill into for the window and a screenshot.
+#[derive(Clone)]
+struct CellText {
+    p: Pos,
+    shown: String,
+    style: Style,
+    align: HAlign,
+    error: bool,
+    x: f32,
+    w: f32,
+}
+
+impl CellText {
+    fn new(sheet: &Sheet, calc: &Calc, editing: Option<Pos>, p: Pos, x: f32) -> Self {
+        let w = sheet.width(p.col);
+        let style = sheet.style(p);
+        let computed = calc.values().get(&p);
+        let value = computed.map_or(&Value::Empty, |c| &c.value);
+        let mut shown = calc.display(sheet, p);
+        let align = style.align.unwrap_or(match value {
+            Value::Num(_) => HAlign::Right,
+            Value::Bool(_) | Value::Err(_) => HAlign::Center,
+            _ => HAlign::Left,
+        });
+        let need = text_width(&shown, style.bold);
+        let room = w - 2.0 * PAD;
+        let (mut x, mut w) = (x, w);
+        if let Value::Num(n) = value {
+            if need > room {
+                shown = squeeze(
+                    *n,
+                    computed.map_or(Format::Auto, |c| c.format),
+                    style.decimals,
+                    room,
+                    style.bold,
+                );
             }
-            w += sheet.width(c);
+        } else if need > room && align != HAlign::Center {
+            // Text runs on over empty neighbours.
+            let free = |c: u32| {
+                let q = Pos::new(c, p.row);
+                sheet.input(q).is_empty() && editing != Some(q)
+            };
+            let mut c = p.col;
+            while need > w - 2.0 * PAD {
+                if align == HAlign::Right {
+                    if c == 0 || !free(c - 1) {
+                        break;
+                    }
+                    c -= 1;
+                    x -= sheet.width(c);
+                } else {
+                    c += 1;
+                    if c >= sheet.cols() || !free(c) {
+                        break;
+                    }
+                }
+                w += sheet.width(c);
+            }
+        }
+        Self {
+            p,
+            shown,
+            style,
+            align,
+            error: matches!(value, Value::Err(_)),
+            x,
+            w,
         }
     }
-    let ink = match (value, style.color) {
-        (Value::Err(_), _) => t.danger,
-        (_, Some(tint)) => t.ink(tint),
-        _ => t.text_on(style.fill),
-    };
-    let e = text(shown)
-        .key(p.to_string())
-        .font(cell_font(style.bold, style.italic))
-        .color(ink)
-        .align(match align {
-            HAlign::Left => Align::Start,
-            HAlign::Center => Align::Center,
-            HAlign::Right => Align::End,
-        })
-        .align_y(Align::Center)
-        .truncate_fade()
-        .absolute(x, y)
-        .size(w, ROW_H)
-        .px(PAD);
-    e.inert()
+
+    fn view(self, t: &Theme, y: f32) -> El {
+        let Self {
+            p,
+            shown,
+            style,
+            align,
+            error,
+            x,
+            w,
+        } = self;
+        let ink = match (error, style.color) {
+            (true, _) => t.danger,
+            (_, Some(tint)) => t.ink(tint),
+            _ => t.text_on(style.fill),
+        };
+        let e = text(shown)
+            .key(p.to_string())
+            .font(cell_font(style.bold, style.italic))
+            .color(ink)
+            .align(match align {
+                HAlign::Left => Align::Start,
+                HAlign::Center => Align::Center,
+                HAlign::Right => Align::End,
+            })
+            .align_y(Align::Center)
+            .truncate_fade()
+            .absolute(x, y)
+            .size(w, ROW_H)
+            .px(PAD);
+        e.inert()
+    }
 }
 
 /// A number too wide for its column, with fewer decimals until it fits, or `###`.
