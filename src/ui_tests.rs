@@ -157,6 +157,185 @@ impl Window {
 }
 
 #[test]
+fn select_filters_and_commits_only_an_option() {
+    let mut w = Window::blank();
+    w.keys("=select(\"Todo\",\"Doing\",\"Done\")\n");
+    let formula = "=SELECT(\"Todo\",\"Doing\",\"Done\")";
+    assert_eq!(w.input("A1"), formula);
+    assert_eq!(w.shown("A1"), "");
+    w.click("pick-A1");
+    assert!(w.rt.state.picking());
+    assert_eq!(w.selected(), "A1");
+    w.keys("dOn");
+    assert_eq!(w.rt.state.input.text, "dOn");
+    w.keys("\n");
+    assert_eq!(w.shown("A1"), "Done");
+    assert_eq!(w.input("A1"), formula);
+    w.keys("xyz\n");
+    assert_eq!(w.shown("A1"), "Done");
+    w.press(Key::Escape, Mods::NONE);
+    assert!(!w.rt.state.picking());
+    w.keys("to\n");
+    assert_eq!(w.shown("A1"), "Todo");
+    w.cmd('z');
+    assert_eq!(w.shown("A1"), "Done");
+    w.press(Key::Backspace, Mods::NONE);
+    assert_eq!(w.shown("A1"), "");
+    assert_eq!(w.input("A1"), formula);
+    w.press(Key::Function(2), Mods::NONE);
+    assert_eq!(w.rt.state.input.text, formula);
+}
+
+#[test]
+fn select_prefers_an_exact_match_without_reordering_the_list() {
+    let mut w = Window::blank();
+    w.keys("=sel");
+    w.click("fn-SELECT");
+    w.keys("\"Not done\",\"Done soon\",\"Done\")\n");
+    w.click_cell("A1");
+    w.keys("done\n");
+    assert_eq!(w.shown("A1"), "Done");
+    w.keys("n\n");
+    assert_eq!(w.shown("A1"), "Not done");
+    w.cmd('z');
+    assert_eq!(w.shown("A1"), "Done");
+    w.cmd('y');
+    assert_eq!(w.shown("A1"), "Not done");
+}
+
+#[test]
+fn select_leaves_the_formula_alone_when_focus_moves() {
+    let mut w = Window::blank();
+    let formula = "=SELECT(\"Red\",\"Green\")";
+    w.keys(formula);
+    w.keys("\n");
+    w.click("pick-A1");
+    w.keys("gr");
+    w.click("bar");
+    assert_eq!(w.rt.state.input.text, formula);
+    w.keys("\n");
+    w.click("pick-A1");
+    w.keys("red");
+    w.click_cell("D2");
+    assert!(!w.rt.state.picking());
+    assert_eq!(w.selected(), "D2");
+    assert_eq!(w.input("A1"), formula);
+    assert_eq!(w.shown("A1"), "");
+}
+
+#[test]
+fn select_scrolls_to_the_highlight_and_filters_a_long_list() {
+    let mut w = Window::blank();
+    w.rt.update(|s, tx| {
+        s.change(tx, |sheet| {
+            for r in 0..400 {
+                sheet.enter(Pos::new(0, r), &format!("Item {r}"));
+            }
+            sheet.enter(pos("B1"), "=SELECT(A:A)");
+        })
+    });
+    w.frames(3);
+    w.click("pick-B1");
+    w.press(Key::Up, Mods::NONE);
+    w.frames(30);
+    assert!(w.rt.find("select-option-399").is_some());
+    w.keys("\n");
+    assert_eq!(w.shown("B1"), "Item 399");
+    w.keys(" ");
+    w.frames(30);
+    assert!(w.rt.find("select-option-399").is_some());
+    w.keys("item 2");
+    w.frames(30);
+    w.click("select-option-2");
+    assert_eq!(w.shown("B1"), "Item 2");
+}
+
+#[test]
+fn select_checks_the_whole_paste_and_copies_the_picked_value() {
+    let mut w = Window::blank();
+    let formula = "=SELECT(\"Red\",\"Green\")";
+    w.keys(formula);
+    w.keys("\t");
+    w.keys(formula);
+    w.keys("\n");
+    w.click_cell("A1");
+    w.rt.paste("Green\tBlue");
+    w.frames(2);
+    assert!(w.rt.state.picking());
+    assert_eq!(w.selected(), "B1");
+    assert_eq!(w.shown("A1"), "");
+    w.press(Key::Escape, Mods::NONE);
+    w.click_cell("A1");
+    w.rt.paste("Green\tRed");
+    w.frames(2);
+    assert_eq!(w.shown("A1"), "Green");
+    assert_eq!(w.shown("B1"), "Red");
+    w.cmd('c');
+    w.click_cell("A2");
+    w.rt.paste("Green\tRed");
+    w.frames(2);
+    assert_eq!(w.input("A2"), formula);
+    assert_eq!(w.shown("A2"), "Green");
+    w.click_cell("B2");
+    w.keys("g\t");
+    assert_eq!(w.selected(), "C2");
+    assert_eq!(w.shown("B2"), "Green");
+    assert_eq!(w.shown("B1"), "Red");
+}
+
+#[test]
+fn select_checks_lists_against_the_same_paste_in_dependency_order() {
+    let mut w = Window::blank();
+    w.keys("=SELECT(B1)\t=SELECT(C1)\tRed\n");
+    w.click_cell("A1");
+    w.rt.paste("Blue\tBlue\tBlue");
+    w.frames(2);
+    assert_eq!(w.shown("A1"), "Blue");
+    assert_eq!(w.shown("B1"), "Blue");
+    assert_eq!(w.input("B1"), "=SELECT(C1)");
+    w.click_cell("A1");
+    w.rt.paste("Blue\tGreen\tGreen");
+    w.frames(2);
+    assert!(w.rt.state.picking());
+    assert_eq!(w.selected(), "A1");
+    assert_eq!(w.shown("B1"), "Blue");
+    assert_eq!(w.shown("C1"), "Blue");
+    w.keys("unknown\t");
+    assert!(!w.rt.state.picking());
+    assert_eq!(w.shown("A1"), "Blue");
+    assert_eq!(w.selected(), "B1");
+    w.cmd('z');
+    assert_eq!(w.shown("A1"), "");
+    assert_eq!(w.shown("C1"), "Red");
+}
+
+#[test]
+fn select_reopens_with_its_formula_and_choice() {
+    let mut w = Window::blank();
+    w.keys("Plum\nApricot\nPear\n");
+    w.click_cell("B1");
+    w.keys("=select(");
+    w.drag(w.at("A1"), w.at("A3"));
+    w.keys(")\n");
+    w.click_cell("B1");
+    w.keys("\n");
+    w.press(Key::Down, Mods::NONE);
+    w.keys("\n");
+    assert_eq!(w.shown("B1"), "Apricot");
+    w.click("pick-B1");
+    w.click("select-option-2");
+    assert_eq!(w.shown("B1"), "Pear");
+    let saved = store::Saved::of(w.rt.state.doc()).json();
+    let sheet = store::Saved::parse(&saved).unwrap().sheet();
+    assert_eq!(sheet, *w.rt.state.sheet());
+    assert_eq!(sheet.input(pos("B1")), "=SELECT(A1:A3)");
+    w.click_cell("A3");
+    w.keys("Grape\n");
+    assert_eq!(w.shown("B1"), "Pear");
+    assert!(w.rt.state.calc.choices(pos("B1")).unwrap().missing);
+}
+
+#[test]
 fn a_table_fills_in_from_the_keyboard_alone() {
     let mut w = Window::blank();
     w.keys("Item\tCost\nTea\t$4.50\nCake\t$6\nTotal\t=sum(b2:b3\n");
@@ -590,6 +769,39 @@ mod agent {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn select_only_accepts_listed_choices_from_an_agent() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let formula = "=SELECT(A1:A3)";
+        let write = |start, rows| json!({"table": id, "start": start, "rows": rows});
+        w.agent(
+            "write_cells",
+            write("A1", json!([["Red", formula], ["Green"]])),
+        )
+        .unwrap();
+        let read = json!({"table": id, "range": "B1"});
+        let cell = w.agent("read_table", read.clone()).unwrap();
+        assert_eq!(cell["options"], json!(["Red", "Green"]));
+        assert_eq!(cell["rows"], json!([[""]]));
+        let err = w
+            .agent("write_cells", write("A1", json!([["Blue", "Pink"]])))
+            .unwrap_err();
+        assert!(err.contains("B1"));
+        assert_eq!(w.input("A1"), "Red");
+        w.agent("write_cells", write("A1", json!([["Blue", "Blue"]])))
+            .unwrap();
+        w.agent("write_cells", write("A1", json!([["Red"]])))
+            .unwrap();
+        let cell = w.agent("read_table", read).unwrap();
+        assert_eq!(cell["rows"], json!([["Blue"]]));
+        assert_eq!(cell["inputs"]["B1"], formula);
+        assert_eq!(cell["missing_choice"], true);
+        w.agent("write_cells", write("B1", json!([[""]]))).unwrap();
+        assert_eq!(w.input("B1"), formula);
+        assert_eq!(w.shown("B1"), "");
+    }
 
     #[test]
     fn an_agent_cannot_use_an_old_table_id_while_its_location_is_hidden() {

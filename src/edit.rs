@@ -1,6 +1,8 @@
 //! Typing into a cell: the formula being written, pointing at cells to name them, and
 //! completing function names.
 
+use std::rc::Rc;
+
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::App;
@@ -14,6 +16,7 @@ use crate::grid;
 pub enum Place {
     Cell,
     Bar,
+    Picker,
 }
 
 pub struct Editing {
@@ -29,18 +32,126 @@ pub struct Editing {
     point: (Pos, Pos),
     /// The highlighted completion.
     pub pick: usize,
+    /// Indices into the cell’s list that match what was typed.
+    pub options: Rc<[usize]>,
+}
+
+impl Editing {
+    pub fn active_option(&self) -> Option<String> {
+        self.options
+            .get(self.pick)
+            .map(|i| format!("select-option-{i}"))
+    }
 }
 
 impl Place {
     pub fn key(self) -> &'static str {
         match self {
-            Self::Cell => "cell-input",
+            Self::Cell | Self::Picker => "cell-input",
             Self::Bar => "bar-input",
         }
     }
 }
 
 impl App {
+    pub fn picking(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|e| e.place == Place::Picker)
+    }
+
+    /// The cell editor also filters choices. Only picking a row commits a value.
+    pub fn open_picker(&mut self, p: Pos, query: &str, tx: &mut Tx) -> bool {
+        self.settle(tx);
+        if self.calc.choices(p).is_none() {
+            return false;
+        }
+        self.select(p, p);
+        self.begin_edit(Place::Picker, Some(query), tx);
+        self.filter_choices(tx);
+        true
+    }
+
+    pub fn filter_choices(&mut self, tx: &mut Tx) {
+        let Some(e) = &mut self.editing else { return };
+        if e.place != Place::Picker {
+            return;
+        }
+        let Some(list) = self.calc.choices(e.pos) else {
+            return;
+        };
+        let query = self.input.text.trim().to_lowercase();
+        if query.is_empty() {
+            e.options = (0..list.items.len()).collect();
+            e.pick = list.selected.unwrap_or(0);
+        } else {
+            // Keep the list in source order. Prefer "Done" to "Not done" for a typed "done".
+            let mut options = Vec::new();
+            let (mut exact, mut prefix) = (None, None);
+            for (i, item) in list.items.iter().enumerate() {
+                let label = item.label().to_lowercase();
+                if label == query {
+                    exact.get_or_insert(options.len());
+                }
+                if label.starts_with(&query) {
+                    prefix.get_or_insert(options.len());
+                }
+                if label.contains(&query) {
+                    options.push(i);
+                }
+            }
+            e.options = options.into();
+            e.pick = exact.or(prefix).unwrap_or(0);
+        }
+        if e.pick == 0 {
+            tx.scroll_to_instant("select-list", 0.0, 0.0);
+        }
+    }
+
+    pub fn pick_choice(&mut self, index: usize, tx: &mut Tx) {
+        let Some(e) = &self.editing else { return };
+        let p = e.pos;
+        let Some(item) = self
+            .calc
+            .choices(p)
+            .and_then(|list| list.items.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.cancel_edit(tx);
+        self.change(tx, |s| s.choose(p, Some(&item)));
+    }
+
+    fn picker_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(e) = &mut self.editing else {
+            return false;
+        };
+        if self.input.preedit().is_some() {
+            return false;
+        }
+        let n = e.options.len();
+        match ev.key {
+            Key::Escape => self.cancel_edit(tx),
+            Key::Function(2) => self.begin_edit(Place::Cell, None, tx),
+            Key::Enter | Key::Tab => {
+                if let Some(&i) = e.options.get(e.pick) {
+                    self.pick_choice(i, tx);
+                } else if ev.key == Key::Tab {
+                    self.cancel_edit(tx);
+                }
+                if ev.key == Key::Tab {
+                    self.next_col(ev.mods.shift, tx);
+                }
+            }
+            Key::Up | Key::Down if n > 0 => {
+                e.pick = (e.pick + if ev.key == Key::Up { n - 1 } else { 1 }) % n;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Edits the active cell. `typed` replaces what it holds; `None` keeps it.
     pub fn begin_edit(&mut self, place: Place, typed: Option<&str>, tx: &mut Tx) {
         let pos = self.sel().active;
@@ -57,6 +168,7 @@ impl App {
             pointed: None,
             point: (pos, pos),
             pick: 0,
+            options: Rc::default(),
         });
         grid::reveal(self, pos, tx);
         tx.focus(place.key(), false);
@@ -66,9 +178,11 @@ impl App {
     /// Keeps what was typed. Without an edit in progress, does nothing.
     pub fn commit(&mut self, tx: &mut Tx) {
         let Some(e) = self.editing.take() else { return };
-        let text = tidy(&self.input.text);
-        if text != self.sheet().input(e.pos) {
-            self.change(tx, |s| s.enter(e.pos, &text));
+        if e.place != Place::Picker {
+            let text = tidy(&self.input.text);
+            if text != self.sheet().input(e.pos) {
+                self.change(tx, |s| s.enter(e.pos, &text));
+            }
         }
         tx.blur();
         tx.instant();
@@ -88,7 +202,7 @@ impl App {
     pub fn can_point(&self) -> bool {
         let Some(e) = &self.editing else { return false };
         let (text, caret) = (&self.input.text, self.caret());
-        if !text.starts_with('=') || caret == 0 {
+        if e.place == Place::Picker || !text.starts_with('=') || caret == 0 {
             return false;
         }
         if let Some((start, s)) = &e.pointed
@@ -182,6 +296,9 @@ impl App {
 
     /// Keys while a cell is being edited, before the text field sees them.
     pub fn edit_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.picking() {
+            return self.picker_key(ev, tx);
+        }
         let options = self.completions();
         let can_point = self.can_point();
         let Some(e) = &mut self.editing else {

@@ -247,6 +247,9 @@ impl App {
     }
 
     pub fn recalc(&mut self) {
+        if self.picking() {
+            self.editing = None;
+        }
         let sheet = self.doc().sheet.clone();
         self.calc.run(&sheet, now_serial());
     }

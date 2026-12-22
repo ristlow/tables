@@ -2,8 +2,8 @@
 //! over them.
 
 use rune::{
-    Align, Color, Cx, El, Icon, LocalTime, PointerPress, PopupItem, PopupMenu, ScrollSpec, Side,
-    Spring, Tx, col, el, icon, row, text, text_input,
+    Align, Color, Cx, El, GrowthSpec, Icon, LocalTime, PointerPress, PopupItem, PopupMenu,
+    ScrollSpec, Side, Spring, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::{Kit, Menu, MenuMetrics, ScrollBar};
 
@@ -15,7 +15,7 @@ use crate::engine::{Calc, Cell, Format, HAlign, Pos, Tint, Value, date, value};
 use crate::grid;
 use crate::store::Doc;
 use crate::swipe;
-use crate::theme::{PACE, Theme, font, icons, theme};
+use crate::theme::{PACE, Theme, font, icons, text_width, theme};
 
 pub const BAR_H: f32 = 52.0;
 const SIDEBAR_W: f32 = 248.0;
@@ -95,7 +95,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         root = root.child(pill);
     }
     if app.editing.is_some() {
-        root = root.children(assist(app, &t));
+        root = root.children(assist(app, &t, &kit));
     }
     if let Some(p) = app.popover {
         root = root.child(
@@ -1293,7 +1293,7 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
             .on_edit(|s: &mut App| &mut s.input)
             .on_input_key(App::edit_key)
     } else {
-        let shown = if app.editing.is_some() {
+        let shown = if app.editing.is_some() && !app.picking() {
             app.input.text.clone()
         } else {
             sheet.input(sel.active).to_string()
@@ -1307,7 +1307,9 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
             .truncate_fade()
             .cursor(rune::Cursor::Text)
             .on_press(|s: &mut App, tx: &mut Tx| {
-                if let Some(e) = &mut s.editing {
+                if let Some(e) = &mut s.editing
+                    && e.place != Place::Picker
+                {
                     e.place = Place::Bar;
                     e.fresh = false;
                     tx.focus(Place::Bar.key(), false);
@@ -1415,9 +1417,54 @@ fn summary(app: &App, t: &Theme) -> Option<El> {
     )
 }
 
-/// Function names that finish the word being typed, or the arguments of the one being filled in.
-fn assist(app: &App, t: &Theme) -> Option<El> {
-    let place = app.editing.as_ref()?.place;
+const SUGGESTION_H: f32 = 26.0;
+
+fn suggestions(t: &Theme, anchor: &str, width: f32, rows: El) -> El {
+    panel(t)
+        .role("listbox")
+        .anchored(anchor, Side::Bottom, Align::Start, 6.0)
+        .instant_changes()
+        .child(rows.w(width).padding(5.0))
+}
+
+fn suggestion(t: &Theme, name: &str, on: bool, help: Option<&str>) -> El {
+    let ink = if on { t.on_accent } else { t.text };
+    let title = text(name.to_owned()).font(font(12.0, 600.0)).color(ink);
+    let mut e = row()
+        .role("option")
+        .label(name)
+        .w_full()
+        .h(SUGGESTION_H)
+        .px(8.0)
+        .gap(12.0)
+        .items_center()
+        .radius(6.0);
+    if let Some(help) = help {
+        e = e.child(title).child(
+            text(help.to_owned())
+                .font(font(12.0, 400.0))
+                .color(if on { t.on_accent.alpha(0.8) } else { t.muted })
+                .truncate()
+                .align(Align::End)
+                .grow(1.0),
+        );
+    } else {
+        e = e.child(title.truncate().grow(1.0));
+    }
+    if on {
+        e.fill(t.accent)
+    } else {
+        e.hover(t.hover)
+    }
+}
+
+/// Function names, hints and SELECT options all follow the editor.
+fn assist(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
+    let e = app.editing.as_ref()?;
+    let place = e.place;
+    if place == Place::Picker {
+        return picker(app, t, kit);
+    }
     let anchor = if place == Place::Cell {
         "editor"
     } else {
@@ -1443,48 +1490,98 @@ fn assist(app: &App, t: &Theme) -> Option<El> {
                 ),
         );
     }
-    let pick = app.editing.as_ref()?.pick.min(options.len() - 1);
+    let pick = e.pick.min(options.len() - 1);
     let rows = options.into_iter().enumerate().map(|(i, f)| {
-        let on = i == pick;
-        let (ink, sub) = if on {
-            (t.on_accent, t.on_accent.alpha(0.8))
-        } else {
-            (t.text, t.muted)
-        };
-        let e = row()
+        suggestion(t, f.name, i == pick, Some(f.help))
             .key(format!("fn-{}", f.name))
-            .role("option")
-            .label(f.name)
-            .w_full()
-            .h(26.0)
-            .px(8.0)
-            .gap(12.0)
-            .items_center()
-            .radius(6.0)
-            .child(text(f.name).font(font(12.0, 600.0)).color(ink))
-            .child(
-                text(f.help)
-                    .font(font(12.0, 400.0))
-                    .color(sub)
-                    .truncate()
-                    .align(Align::End)
-                    .grow(1.0),
-            )
-            .on_press(move |s: &mut App, tx: &mut Tx| s.complete(f, tx));
-        if on {
-            e.fill(t.accent)
-        } else {
-            e.hover(t.hover)
-        }
+            .on_press(move |s: &mut App, tx: &mut Tx| s.complete(f, tx))
     });
     Some(
-        panel(t)
+        suggestions(t, anchor, 340.0, col().children(rows))
             .key("completions")
-            .role("listbox")
-            .label("Functions")
-            .anchored(anchor, Side::Bottom, Align::Start, 6.0)
-            .instant_changes()
-            .child(col().w(340.0).padding(5.0).children(rows)),
+            .label("Functions"),
+    )
+}
+
+/// Only build rows near the viewport, even for a whole column of options.
+fn picker(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
+    let e = app.editing.as_ref()?;
+    let list = app.calc.choices(e.pos)?;
+    let count = e.options.len();
+    let width = list
+        .items
+        .iter()
+        .take(50)
+        .map(|item| text_width(&item.label(), true) + 52.0)
+        .fold(app.sheet().width(e.pos.col), f32::max)
+        .clamp(180.0, 340.0);
+    let body = if count == 0 {
+        let message = if list.items.is_empty() {
+            "No options"
+        } else {
+            "No matches"
+        };
+        col().child(
+            text(message)
+                .h(SUGGESTION_H)
+                .px(8.0)
+                .align_y(Align::Center)
+                .font(font(12.0, 400.0))
+                .color(t.muted),
+        )
+    } else {
+        let items = list.items.clone();
+        let selected = list.selected;
+        let pick = e.pick;
+        let options = e.options.clone();
+        let keys = options.clone();
+        let theme = *t;
+        let rows = col()
+            .key("select-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                SUGGESTION_H,
+                move |_: &App, i| format!("select-option-{}", keys[i]).into(),
+                move |_: &App, i| {
+                    let index = options[i];
+                    let label = items[index].label();
+                    let mut row = suggestion(&theme, &label, i == pick, None)
+                        .focus_selected(Some(index) == selected)
+                        .on_press(move |s: &mut App, tx: &mut Tx| s.pick_choice(index, tx));
+                    if text_width(&label, true) + 52.0 > width {
+                        row = row.help(label);
+                    }
+                    if Some(index) == selected {
+                        row = row.child(icon(&icons::CHECK, 16.0).color(if i == pick {
+                            theme.on_accent
+                        } else {
+                            theme.accent
+                        }));
+                    }
+                    row
+                },
+            )
+            .reveal_selected(true)
+            .virtual_selected_row(e.active_option().as_deref());
+        col().child(
+            col()
+                .key("select-list")
+                .w_full()
+                .h(count.min(7) as f32 * SUGGESTION_H)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows)
+                .scroll_bar(kit),
+        )
+    };
+    Some(
+        suggestions(t, "editor", width, body)
+            .key("choices")
+            .preserve_focus_on_press(true)
+            .label(format!("Options for {}", e.pos)),
     )
 }
 

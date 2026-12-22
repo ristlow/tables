@@ -4,7 +4,8 @@
 //! and the selection one box, however large the sheet.
 
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, Phase, PointerPress, Spring, Tx, col, el, text, text_input,
+    Align, Color, Cursor, Drag, El, Key, Phase, PointerPress, Spring, Tx, col, el, icon, text,
+    text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -12,7 +13,7 @@ use crate::actions;
 use crate::app::{App, Hold};
 use crate::edit::Place;
 use crate::engine::{Calc, Format, HAlign, Pos, Rect, Sheet, Style, Value, col_name, parse, value};
-use crate::theme::{Theme, cell_font, font, text_width};
+use crate::theme::{Theme, cell_font, font, icons, text_width};
 
 #[cfg(unix)]
 pub mod screenshot;
@@ -23,6 +24,7 @@ pub const HEAD_H: f32 = 24.0;
 /// The strip of row numbers.
 pub const GUTTER: f32 = 44.0;
 const PAD: f32 = 7.0;
+const PICKER_W: f32 = 23.0;
 pub const SCROLLER: &str = "grid-scroll";
 /// Rows and columns drawn past each edge, so a small scroll rebuilds nothing.
 const SPARE: u32 = 6;
@@ -354,7 +356,14 @@ fn fitted_width(app: &App, col: u32) -> f32 {
     let widest = sheet
         .filled(all)
         .into_iter()
-        .map(|p| text_width(&app.calc.display(sheet, p), sheet.style(p).bold))
+        .map(|p| {
+            let w = text_width(&app.calc.display(sheet, p), sheet.style(p).bold);
+            if app.calc.choices(p).is_some() {
+                w.max(text_width("Select…", false)) + PICKER_W - PAD
+            } else {
+                w
+            }
+        })
         .fold(0.0, f32::max);
     if widest == 0.0 {
         crate::engine::sheet::DEFAULT_COL_WIDTH
@@ -453,6 +462,31 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
             }
             if !cell.input.is_empty() && editing != Some(*p) {
                 texts.push(CellText::new(sheet, &app.calc, editing, *p, x).view(t, y));
+                if let Some(list) = app.calc.choices(*p)
+                    && !app.can_point()
+                {
+                    let p = *p;
+                    let help = if list.missing {
+                        "Selection no longer in list"
+                    } else {
+                        "Choose a value"
+                    };
+                    texts.push(
+                        el().key(format!("pick-{p}"))
+                            .role("button")
+                            .label(format!("{help} for {p}"))
+                            .help(help)
+                            .has_popup(rune::HasPopup::Listbox)
+                            .absolute(x + w - PICKER_W, y + 3.0)
+                            .size(20.0, 20.0)
+                            .radius(5.0)
+                            .hover(t.hover)
+                            .press(t.press)
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.open_picker(p, "", tx);
+                            }),
+                    );
+                }
             }
         }
         x += w;
@@ -495,6 +529,8 @@ struct CellText {
     style: Style,
     align: HAlign,
     error: bool,
+    /// A picker reserves the end of the cell for a chevron or a warning.
+    picker: Option<bool>,
     x: f32,
     w: f32,
 }
@@ -506,13 +542,14 @@ impl CellText {
         let computed = calc.values().get(&p);
         let value = computed.map_or(&Value::Empty, |c| &c.value);
         let mut shown = calc.display(sheet, p);
+        let picker = calc.choices(p).map(|list| list.missing);
         let align = style.align.unwrap_or(match value {
             Value::Num(_) => HAlign::Right,
             Value::Bool(_) | Value::Err(_) => HAlign::Center,
             _ => HAlign::Left,
         });
         let need = text_width(&shown, style.bold);
-        let room = w - 2.0 * PAD;
+        let room = w - PAD - if picker.is_some() { PICKER_W } else { PAD };
         let (mut x, mut w) = (x, w);
         if let Value::Num(n) = value {
             if need > room {
@@ -524,7 +561,7 @@ impl CellText {
                     style.bold,
                 );
             }
-        } else if need > room && align != HAlign::Center {
+        } else if need > room && align != HAlign::Center && picker.is_none() {
             // Text runs on over empty neighbours.
             let free = |c: u32| {
                 let q = Pos::new(c, p.row);
@@ -553,6 +590,7 @@ impl CellText {
             style,
             align,
             error: matches!(value, Value::Err(_)),
+            picker,
             x,
             w,
         }
@@ -565,6 +603,7 @@ impl CellText {
             style,
             align,
             error,
+            picker,
             x,
             w,
         } = self;
@@ -573,21 +612,41 @@ impl CellText {
             (_, Some(tint)) => t.ink(tint),
             _ => t.text_on(style.fill),
         };
-        let e = text(shown)
+        let empty = picker.is_some() && shown.is_empty();
+        let muted = if style.fill.is_some() {
+            t.text_on(style.fill).alpha(0.65)
+        } else {
+            t.muted
+        };
+        let e = text(if empty { "Select…".into() } else { shown })
             .key(p.to_string())
             .font(cell_font(style.bold, style.italic))
-            .color(ink)
+            .color(if empty { muted } else { ink })
             .align(match align {
                 HAlign::Left => Align::Start,
                 HAlign::Center => Align::Center,
                 HAlign::Right => Align::End,
             })
             .align_y(Align::Center)
-            .truncate_fade()
-            .absolute(x, y)
-            .size(w, ROW_H)
-            .px(PAD);
-        e.inert()
+            .truncate_fade();
+        if let Some(missing) = picker {
+            let (glyph, color) = if missing {
+                (&icons::WARNING, t.warning)
+            } else {
+                (&icons::CHEVRON, muted)
+            };
+            el().absolute(x, y)
+                .size(w, ROW_H)
+                .inert()
+                .child(e.size(w, ROW_H).pl(PAD).pr(PICKER_W))
+                .child(
+                    icon(glyph, 16.0)
+                        .absolute(w - PICKER_W + 2.0, 5.0)
+                        .color(color),
+                )
+        } else {
+            e.absolute(x, y).size(w, ROW_H).px(PAD).inert()
+        }
     }
 }
 
@@ -635,7 +694,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
         );
     }
     if let Some(e) = &app.editing {
-        if app.input.text.starts_with('=') {
+        if e.place != Place::Picker && app.input.text.starts_with('=') {
             for (i, (reference, _)) in parse::references(&app.input.text).iter().enumerate() {
                 let r = app.sheet().trim(clamp(app, reference.rect()));
                 if meets(layer, r) {
@@ -769,6 +828,43 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
     let edge = app.scroll.get()[0] + app.viewport[2] - GUTTER - 8.0;
     let want = text_width(&app.input.text, style.bold) + 2.0 * PAD + 16.0;
     let w = want.min(edge - x).max(w);
+    let mut field = text_input(&app.input, cell_font(style.bold, style.italic))
+        .key(Place::Cell.key())
+        .label(format!("Edit {p}"))
+        .single_line()
+        .color(ink)
+        .caret(t.accent, t.accent.alpha(0.25))
+        .align_y(Align::Center)
+        .no_focus_ring()
+        .grow(1.0)
+        .h_full()
+        .px(PAD + 1.0)
+        .on_edit(|s: &mut App| &mut s.input)
+        .on_input_key(App::edit_key);
+    if place == Place::Picker
+        && let Some(e) = &app.editing
+    {
+        let shown = app.calc.display(sheet, p);
+        field = field
+            .role("combobox")
+            .label(format!("Filter options for {p}"))
+            .has_popup(rune::HasPopup::Listbox)
+            .auto_complete(rune::AutoComplete::List)
+            .controls("choices")
+            .placeholder(
+                if shown.is_empty() {
+                    "Select…".into()
+                } else {
+                    shown
+                },
+                t.muted,
+            )
+            .expanded(true)
+            .on_input_change(App::filter_choices);
+        if let Some(key) = e.active_option() {
+            field = field.active_descendant(key);
+        }
+    }
     el().key("editor")
         .absolute(x - 1.0, y - 1.0)
         .size(w + 2.0, ROW_H + 2.0)
@@ -776,21 +872,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         .border(2.0, t.accent)
         .radius(4.0)
         .shadow(2.0, 10.0, t.shadow)
-        .child(
-            text_input(&app.input, cell_font(style.bold, style.italic))
-                .key(Place::Cell.key())
-                .label(format!("Edit {p}"))
-                .single_line()
-                .color(ink)
-                .caret(t.accent, t.accent.alpha(0.25))
-                .align_y(Align::Center)
-                .no_focus_ring()
-                .grow(1.0)
-                .h_full()
-                .px(PAD + 1.0)
-                .on_edit(|s: &mut App| &mut s.input)
-                .on_input_key(App::edit_key),
-        )
+        .child(field)
 }
 
 fn letters(app: &App, t: &Theme) -> Vec<El> {

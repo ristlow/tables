@@ -219,6 +219,109 @@ fn loan_functions_match_published_figures() {
 }
 
 #[test]
+fn select_uses_the_chosen_value_and_keeps_a_missing_choice() {
+    let mut s = sheet(&[
+        ("A1", "Pear"),
+        ("A2", "Apple"),
+        ("A3", "Pear"),
+        ("A4", "=\"\""),
+        ("B1", "=SELECT(\"None\"; A1:A5; \"Apple\")"),
+        ("C1", "=COUNTIF(B1:B5,\"Apple\")"),
+        ("C2", "=ISBLANK(B1)"),
+        ("C3", "=COUNTA(B1:B5)"),
+        ("C4", "=COUNTBLANK(B1:B5)"),
+    ]);
+    let p = pos("B1");
+    let c = calc(&s);
+    let choices = c.choices(p).unwrap();
+    assert_eq!(
+        choices.items.iter().map(|v| v.label()).collect::<Vec<_>>(),
+        ["None", "Pear", "Apple"]
+    );
+    assert_eq!(c.value(p), Value::Empty);
+    assert_eq!(shown(&s, "C2"), "TRUE");
+    assert_eq!(shown(&s, "C3"), "0");
+    assert_eq!(shown(&s, "C4"), "5");
+    s.choose(p, Some(&choices.items[2]));
+    assert_eq!(shown(&s, "C1"), "1");
+    assert_eq!(shown(&s, "C2"), "FALSE");
+    s.enter(p, "=SELECT(A1:A5)");
+    s.enter(pos("A1"), "Apple");
+    s.enter(pos("A2"), "Pear");
+    assert_eq!(calc(&s).choices(p).unwrap().selected, Some(0));
+    s.enter(pos("A1"), "Orange");
+    assert!(calc(&s).choices(p).unwrap().missing);
+    assert_eq!(shown(&s, "B1"), "Apple");
+    assert_eq!(shown(&s, "C1"), "1");
+    s.enter(pos("A5"), "Apple");
+    assert!(!calc(&s).choices(p).unwrap().missing);
+    s.enter(p, "Plain");
+    assert!(s.cell(p).unwrap().choice.is_none());
+}
+
+#[test]
+fn select_reads_ranges_in_order_and_evaluates_each_rows_expressions() {
+    let s = sheet(&[
+        ("A1", "Tea"),
+        ("A2", "=1/0"),
+        ("A3", "Coffee"),
+        ("B1", "Juice"),
+        ("B2", "Water"),
+        ("B3", " "),
+        ("C1", "=SELECT(A1:B3,ROW())"),
+        ("C2", "=SELECT(A1:B3,ROW())"),
+        ("C3", "=SELECT(A1:B3)"),
+        ("C4", "=SELECT(A1:B3)"),
+    ]);
+    let c = calc(&s);
+    let list = |address| c.choices(pos(address)).unwrap().items.as_ref();
+    assert_eq!(
+        list("C1").iter().map(|v| v.label()).collect::<Vec<_>>(),
+        ["Tea", "Juice", "Water", "Coffee", "1"]
+    );
+    assert_eq!(list("C2").last().unwrap().value(), Value::Num(2.0));
+    assert!(std::ptr::eq(list("C3"), list("C4")));
+    assert_eq!(s.sort_region(pos("C1")), Some(rect("A1:C4")));
+}
+
+#[test]
+fn select_keeps_numbers_and_text_distinct_and_moves_with_its_row() {
+    let mut s = sheet(&[
+        ("A1", "2"),
+        ("A2", "1"),
+        ("A3", "3"),
+        ("C1", "$12.50"),
+        ("C2", "'007"),
+        ("B1", "=SELECT($C$1:$C$2,7,TRUE)"),
+        ("D1", "=SUM(B1:B3)"),
+    ]);
+    let p = pos("B1");
+    let c = calc(&s);
+    let items = &c.choices(p).unwrap().items;
+    assert_eq!(items[1].value(), Value::text("007"));
+    assert_eq!(items[2].value(), Value::Num(7.0));
+    assert_eq!(items[3].value(), Value::Bool(true));
+    s.fill(rect("B1"), rect("B1:B3"));
+    s.choose(p, Some(&items[0]));
+    assert_eq!(shown(&s, "D1"), "$12.50");
+    assert_eq!(s.sort_region(pos("A1")), Some(rect("A1:D3")));
+    s.sort(&calc(&s).sort_order(rect("A1:B3"), 0, false));
+    assert_eq!(shown(&s, "B2"), "$12.50");
+    assert_eq!(shown(&s, "B1"), "");
+    s.splice(Splice {
+        cols: true,
+        at: 2,
+        count: 1,
+    });
+    assert_eq!(s.input(pos("B2")), "=SELECT($D$1:$D$2,7,TRUE)");
+    assert_eq!(shown(&s, "B2"), "$12.50");
+    assert_eq!(show("=SELECT()"), "#VALUE!");
+    assert_eq!(show("=SELECT(1E999)"), "#NUM!");
+    assert_eq!(show("=SUM(SELECT(1,2))"), "#VALUE!");
+    assert_eq!(shown(&sheet(&[("A1", "=SELECT(A:A)")]), "A1"), "#CIRC!");
+}
+
+#[test]
 fn every_listed_function_is_implemented() {
     assert!(
         FUNCTIONS.windows(2).all(|w| w[0].name < w[1].name),

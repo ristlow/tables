@@ -59,6 +59,13 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub fn choices(&self) -> Option<&[Expr]> {
+        match self {
+            Expr::Call(name, args) if name == "SELECT" && !args.is_empty() => Some(args),
+            _ => None,
+        }
+    }
+
     pub fn each_ref(&self, f: &mut impl FnMut(&Reference)) {
         match self {
             Expr::Ref(r) => f(r),

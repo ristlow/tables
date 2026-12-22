@@ -107,6 +107,7 @@ pub const FUNCTIONS: &[Function] = functions! {
     "ROW" "[cell]" "Row number of a cell";
     "ROWS" "range" "Number of rows in a range";
     "SEARCH" "search, text, [start]" "Position of text, ignoring case";
+    "SELECT" "value or range, …" "Choose from a dropdown list";
     "SIGN" "number" "1, 0 or −1";
     "SIN" "angle" "Sine of an angle in radians";
     "SMALL" "range, n" "The nth smallest number";
@@ -504,6 +505,8 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         Ok(Value::text(s))
     };
     match name {
+        // A selection belongs to a cell. It must be the outermost formula.
+        "SELECT" => Err(BAD),
         // Totals
         "SUM" => num(a.nums(0)?.iter().sum()),
         "PRODUCT" => {

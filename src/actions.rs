@@ -4,8 +4,9 @@ use rune::{Key, KeyEvent, PopupItem, PopupMenu, Tx};
 
 #[cfg(unix)]
 use crate::app::Popover;
-use crate::app::{App, Clip};
+use crate::app::{App, Clip, now_serial};
 use crate::edit::Place;
+use crate::engine::sheet::Picks;
 use crate::engine::{
     Cell, Format, HAlign, Pos, Rect, Splice, Style, Tint, Value, col_name, delimited,
 };
@@ -110,6 +111,24 @@ impl App {
                 self.showing_deleted = false;
             }
             return false;
+        }
+        let p = self.sel().active;
+        if self.sel().rect().is_single() && self.calc.choices(p).is_some() && !cmd && !ev.mods.ctrl
+        {
+            match &ev.key {
+                Key::Enter => return self.open_picker(p, "", tx),
+                Key::Down if ev.mods.alt => return self.open_picker(p, "", tx),
+                Key::Text(s) if s != "=" && !s.chars().any(char::is_control) => {
+                    return self.open_picker(p, s.trim_start(), tx);
+                }
+                Key::Backspace | Key::Delete
+                    if self.sheet().cell(p).is_some_and(|c| c.choice.is_some()) =>
+                {
+                    self.change(tx, |s| s.choose(p, None));
+                    return true;
+                }
+                _ => {}
+            }
         }
         if let Some(step) = grid::arrow(&ev.key) {
             if cmd {
@@ -451,9 +470,10 @@ impl App {
         let same = |a: &str, b: &str| {
             a.replace("\r\n", "\n").trim_end_matches('\n') == b.trim_end_matches('\n')
         };
-        let clip = self.clip.take().filter(|c| same(text, &c.text));
-        // A copy pastes again and again; a cut moves its cells once.
-        self.clip = clip.clone().filter(|c| !c.cut);
+        let clip = self.clip.as_ref().filter(|c| same(text, &c.text));
+        // Check the whole paste before clearing a cut or changing any cells.
+        let mut sheet = self.sheet().clone();
+        let mut picks = Picks::default();
         let landed = if let Some(c) = clip {
             let (w, h) = (c.rect.cols(), c.rect.rows());
             // A copy repeats to fill a selection that is a multiple of its size.
@@ -465,27 +485,27 @@ impl App {
                 Pos::new(at.min.col + w - 1, at.min.row + h - 1)
             };
             let dst = Rect::new(at.min, max);
-            let (cells, cut, src) = (c.cells, c.cut && c.doc == self.doc().id, c.rect);
-            self.change(tx, |s| {
-                if cut {
-                    for p in src.iter() {
-                        s.put(p, Cell::default());
-                    }
+            let (cells, cut, src) = (&c.cells, c.cut && c.doc == self.doc().id, c.rect);
+            if cut {
+                for p in src.iter() {
+                    sheet.put(p, Cell::default());
                 }
-                for p in dst.iter() {
-                    let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h);
-                    let mut cell = cells[(dr * w + dc) as usize].clone();
-                    if cell.is_formula() && !cut {
-                        let (dcol, drow) = (
-                            i64::from(p.col) - i64::from(src.min.col + dc),
-                            i64::from(p.row) - i64::from(src.min.row + dr),
-                        );
-                        cell.input =
-                            crate::engine::parse::shift_input(&cell.input, dcol, drow).into();
-                    }
-                    s.put(p, cell);
+            }
+            for p in dst.iter() {
+                let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h);
+                let mut cell = cells[(dr * w + dc) as usize].clone();
+                if !cell.is_formula() && picks.pick(&mut sheet, p, &cell.input) {
+                    continue;
                 }
-            });
+                if cell.is_formula() && !cut {
+                    let (dcol, drow) = (
+                        i64::from(p.col) - i64::from(src.min.col + dc),
+                        i64::from(p.row) - i64::from(src.min.row + dr),
+                    );
+                    cell.input = crate::engine::parse::shift_input(&cell.input, dcol, drow).into();
+                }
+                sheet.put(p, cell);
+            }
             dst
         } else {
             let rows = delimited::read(text, '\t');
@@ -500,22 +520,29 @@ impl App {
                     Pos::new(at.min.col + w - 1, at.min.row + rows.len() as u32 - 1),
                 )
             };
-            self.change(tx, |s| {
-                if single {
-                    dst.iter().for_each(|p| s.enter(p, &rows[0][0]));
-                    return;
+            if single {
+                for p in dst.iter() {
+                    picks.enter(&mut sheet, p, &rows[0][0]);
                 }
+            } else {
                 for (r, row) in rows.iter().enumerate() {
                     for (c, input) in row.iter().enumerate() {
-                        s.enter(
-                            Pos::new(dst.min.col + c as u32, dst.min.row + r as u32),
-                            input,
-                        );
+                        let p = Pos::new(dst.min.col + c as u32, dst.min.row + r as u32);
+                        picks.enter(&mut sheet, p, input);
                     }
                 }
-            });
+            }
             dst
         };
+        if let Err((p, _)) = picks.apply(&mut sheet, now_serial()) {
+            self.open_picker(p, "", tx);
+            return;
+        }
+        // A copy pastes again and again; a cut moves its cells once.
+        if clip.is_none_or(|c| c.cut) {
+            self.clip = None;
+        }
+        self.change(tx, |s| *s = sheet);
         self.select(landed.min, landed.max);
     }
 

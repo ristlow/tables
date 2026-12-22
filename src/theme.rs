@@ -29,7 +29,6 @@ pub struct Theme {
     pub field: Color,
     pub panel: Color,
     pub shadow: Color,
-    #[cfg(not(target_arch = "wasm32"))]
     pub warning: Color,
     pub danger: Color,
 }
@@ -55,7 +54,6 @@ pub fn theme(dark: bool) -> Theme {
             field: Color::srgba(0xFFFFFF14),
             panel: c(0x2C2C2F),
             shadow: Color::srgba(0x00000073),
-            #[cfg(not(target_arch = "wasm32"))]
             warning: c(0xFF9F0A),
             danger: c(0xFF6961),
         }
@@ -78,7 +76,6 @@ pub fn theme(dark: bool) -> Theme {
             field: Color::srgba(0x0000000D),
             panel: c(0xFFFFFF),
             shadow: Color::srgba(0x00000026),
-            #[cfg(not(target_arch = "wasm32"))]
             warning: c(0xCF6300),
             danger: c(0xD70015),
         }
@@ -234,10 +231,10 @@ pub mod icons {
         CLOSE r#"<path d="M6 6l8 8M14 6l-8 8"/>"#;
         CHECK r#"<path d="M4.5 10.5l3.5 3.5 7.5-8"/>"#;
         RECOVER r#"<path d="M4.5 8.5h7.25a4 4 0 0 1 0 8H8M7.5 5.25L4.25 8.5l3.25 3.25"/>"#;
+        WARNING r#"<path stroke-width="1.7" d="M8.6 3.6a1.6 1.6 0 0 1 2.8 0l6.5 11.2a1.6 1.6 0 0 1-1.4 2.4h-13a1.6 1.6 0 0 1-1.4-2.4zM10 7.3v4.1"/><path stroke-width="2" d="M10 14h.01"/>"#;
     }
     #[cfg(not(target_arch = "wasm32"))]
     icons! {
-        WARNING r#"<path stroke-width="1.7" d="M8.6 3.6a1.6 1.6 0 0 1 2.8 0l6.5 11.2a1.6 1.6 0 0 1-1.4 2.4h-13a1.6 1.6 0 0 1-1.4-2.4zM10 7.3v4.1"/><path stroke-width="2" d="M10 14h.01"/>"#;
         FOLDER r#"<path d="M2 5.5a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 8h16"/>"#;
         CLOUD r#"<path d="M6 15.5a3.75 3.75 0 0 1-.6-7.45 4.75 4.75 0 0 1 9.2.95 3.3 3.3 0 0 1-.35 6.5z"/>"#;
         LAPTOP r#"<rect x="4" y="4.5" width="12" height="8.5" rx="1.5"/><path d="M2.5 15.5h15"/>"#;

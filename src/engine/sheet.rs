@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
+use super::choices::{Choice, Choices, Lists};
 use super::date;
 use super::eval::{Computed, Env, Values};
 use super::parse::{self, Expr};
@@ -138,6 +139,8 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 pub struct Cell {
     pub input: Rc<str>,
     pub style: Style,
+    /// Kept separate so the formula bar always shows the list, even after a pick.
+    pub choice: Option<Rc<Choice>>,
 }
 
 impl Default for Cell {
@@ -145,6 +148,7 @@ impl Default for Cell {
         Self {
             input: "".into(),
             style: Style::default(),
+            choice: None,
         }
     }
 }
@@ -156,6 +160,11 @@ impl Cell {
 
     pub fn is_formula(&self) -> bool {
         self.style.format != Format::Text && self.input.len() > 1 && self.input.starts_with('=')
+    }
+
+    fn is_select(&self) -> bool {
+        self.is_formula()
+            && parse::parse(&self.input[1..]).is_ok_and(|expr| expr.choices().is_some())
     }
 }
 
@@ -270,7 +279,16 @@ impl Sheet {
             }
         }
         cell.input = input.into();
+        if cell.choice.is_some() && !cell.is_select() {
+            cell.choice = None;
+        }
         self.put(p, cell);
+    }
+
+    pub fn choose(&mut self, p: Pos, choice: Option<&Choice>) {
+        if let Some(cell) = Rc::make_mut(&mut self.cells).get_mut(&p) {
+            cell.choice = choice.cloned().map(Rc::new);
+        }
     }
 
     pub fn clear(&mut self, r: Rect) {
@@ -278,6 +296,7 @@ impl Sheet {
             let cell = Cell {
                 input: "".into(),
                 style: self.style(p),
+                choice: None,
             };
             self.put(p, cell);
         }
@@ -358,6 +377,7 @@ impl Sheet {
                     let r = r.rect();
                     r.rows() > 1 && r.max.row < p.row
                 })
+                && !cell.is_select()
         })
     }
 
@@ -649,10 +669,52 @@ impl RowOrder {
     }
 }
 
+/// Picks in a paste or an agent write. The same edit can change the source list,
+/// so check these on the draft sheet, in formula dependency order.
+#[derive(Default)]
+pub struct Picks(BTreeMap<Pos, String>);
+
+impl Picks {
+    pub fn enter(&mut self, sheet: &mut Sheet, p: Pos, input: &str) {
+        if input.starts_with('=') || !self.pick(sheet, p, input) {
+            sheet.enter(p, input);
+        }
+    }
+
+    /// Returns false for an ordinary cell, where copying also brings the style.
+    pub fn pick(&mut self, sheet: &mut Sheet, p: Pos, input: &str) -> bool {
+        if !sheet.cell(p).is_some_and(Cell::is_select) {
+            return false;
+        }
+        if input.is_empty() {
+            sheet.choose(p, None);
+        } else {
+            self.0.insert(p, input.to_string());
+        }
+        true
+    }
+
+    pub fn apply(self, sheet: &mut Sheet, now: f64) -> Result<(), (Pos, String)> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut calc = Calc::default();
+        calc.run_with(sheet, now, &self);
+        for (p, input) in self.0 {
+            let Some(item) = calc.choices(p).and_then(Choices::picked) else {
+                return Err((p, input));
+            };
+            sheet.choose(p, Some(item));
+        }
+        Ok(())
+    }
+}
+
 /// Computes a sheet's values, keeping parsed formulas between runs.
 #[derive(Default)]
 pub struct Calc {
     values: Values,
+    choices: BTreeMap<Pos, Choices>,
     parsed: HashMap<Rc<str>, Rc<Formula>>,
     seed: StdCell<u64>,
 }
@@ -678,6 +740,10 @@ enum Mark {
 }
 
 impl Calc {
+    pub fn choices(&self, p: Pos) -> Option<&Choices> {
+        self.choices.get(&p)
+    }
+
     /// Order rows by one column's current values. Empty cells always sort last.
     pub fn sort_order(&self, region: Rect, col: u32, descending: bool) -> RowOrder {
         let mut rows: Vec<_> = (region.min.row..=region.max.row)
@@ -721,6 +787,10 @@ impl Calc {
     /// Formulas run after the ones they read, off an explicit stack: a column of ten thousand
     /// running totals is ten thousand deep, more than a browser's call stack holds.
     pub fn run(&mut self, sheet: &Sheet, now: f64) {
+        self.run_with(sheet, now, &Picks::default());
+    }
+
+    fn run_with(&mut self, sheet: &Sheet, now: f64, picks: &Picks) {
         self.seed.set(
             self.seed
                 .get()
@@ -730,6 +800,8 @@ impl Calc {
         );
         let mut formulas: BTreeMap<Pos, Rc<Formula>> = BTreeMap::new();
         let mut parsed = HashMap::with_capacity(self.parsed.len());
+        let mut lists = Lists::default();
+        self.choices.clear();
         self.values.clear();
         for (p, cell) in sheet.cells() {
             if cell.is_formula() {
@@ -802,12 +874,30 @@ impl Calc {
                     seed: &self.seed,
                 };
                 let expr = &formulas[&p].expr;
-                let value = match env.eval(expr) {
-                    Value::Empty => Value::Num(0.0),
-                    v => v,
-                };
-                let format = env.format_of(expr);
-                self.finish(p, value, format, sheet);
+                if let Some(args) = expr.choices() {
+                    let cell = &sheet.cells()[&p];
+                    match lists.resolve(&env, cell, args) {
+                        Ok(mut list) => {
+                            if let Some(input) = picks.0.get(&p) {
+                                list.selected = list.find(input);
+                            }
+                            // Leave an unpicked cell out of the values map so it counts as blank.
+                            let item = list.picked().or(cell.choice.as_deref());
+                            if let Some(item) = item {
+                                self.finish(p, item.value(), item.format(), sheet);
+                            }
+                            self.choices.insert(p, list);
+                        }
+                        Err(e) => self.finish(p, Value::Err(e), Format::Auto, sheet),
+                    }
+                } else {
+                    let value = match env.eval(expr) {
+                        Value::Empty => Value::Num(0.0),
+                        v => v,
+                    };
+                    let format = env.format_of(expr);
+                    self.finish(p, value, format, sheet);
+                }
                 marks.insert(p, Mark::Done);
                 stack.pop();
             }

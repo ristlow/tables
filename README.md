@@ -28,6 +28,14 @@ Point to the count beside a location and click + to make a table there. Drag a t
 
 Tables uses a folder called `Tables` in iCloud Drive. On other drives, you can also right-click the drive and choose Add Folder. Use Locations at the bottom of the sidebar to show or hide a drive or folder. Hidden tables keep syncing.
 
+## Dropdowns
+
+Enter `=SELECT("Todo", "In progress", "Done")` in a cell. Click its arrow or start typing to narrow the list. Use the arrow keys and Return to choose, or Escape to cancel. Delete clears a choice. Double-click the cell or use the formula bar to edit the list.
+
+Use `=SELECT(A1:A12)` to take the options from other cells. The list updates as you edit them and skips blanks and duplicates. You can mix the two forms, as in `=SELECT("None", $A$1:$A$12)`. The dollar signs keep the range fixed when you fill down.
+
+The cell counts as blank until you pick an option. Other formulas use the value you picked, so `=COUNTIF(B2:B20, "Done")` counts finished tasks. If a choice disappears from the list, Tables keeps your value and shows a warning.
+
 ## Connecting Your Agents
 
 Tables speaks [MCP](https://modelcontextprotocol.io), so an agent can read, create and edit your tables while you watch. Command-Z takes back cell edits and table deletions.
@@ -35,6 +43,8 @@ Tables speaks [MCP](https://modelcontextprotocol.io), so an agent can read, crea
 Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGPT, then restart that app. Tables also shows a shortcut in the sidebar when it finds a supported app in Applications. Hiding a location stops connected apps from accessing its tables through MCP. Collapsing it leaves access unchanged.
 
 `list_tables` includes visible locations, even empty ones, and each table’s last edit time. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
+
+Use `read_table` on one dropdown cell to see its `options`. Use `write_cells` to pick one or send an empty string to clear the choice. An invalid choice leaves the entire edit unapplied.
 
 `format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. If a style is invalid, the error points to the field, such as `formats[1].fill` for the second entry, and nothing changes. Command-Z undoes the batch in one step.
 

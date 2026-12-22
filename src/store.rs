@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use rune::prefs::Prefs;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::choices::Choice;
 use crate::engine::{Cell, Pos, Sheet, Style};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::{Location, Synced};
@@ -71,6 +72,8 @@ pub struct Saved {
     header: bool,
     widths: Vec<(u32, f32)>,
     cells: Vec<(u32, u32, String, Style)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<(u32, u32, Choice)>,
 }
 
 impl Saved {
@@ -85,6 +88,12 @@ impl Saved {
                 .cells()
                 .iter()
                 .map(|(p, c)| (p.col, p.row, c.input.to_string(), c.style))
+                .collect(),
+            choices: doc
+                .sheet
+                .cells()
+                .iter()
+                .filter_map(|(p, c)| Some((p.col, p.row, c.choice.as_deref()?.clone())))
                 .collect(),
         }
     }
@@ -109,8 +118,12 @@ impl Saved {
                 Cell {
                     input: input.into(),
                     style,
+                    choice: None,
                 },
             );
+        }
+        for (col, row, picked) in self.choices {
+            sheet.choose(Pos::new(col, row), Some(&picked));
         }
         sheet
     }

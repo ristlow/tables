@@ -12,6 +12,7 @@ use crate::app::{App, now_ms, now_serial};
 use crate::edit::tidy;
 use crate::engine::functions::FUNCTIONS;
 use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
+use crate::engine::sheet::Picks;
 use crate::engine::value::ErrorKind;
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
@@ -119,7 +120,8 @@ pub fn tools() -> Vec<Json> {
         tool(
             "read_table",
             "Read a table's cells. `rows` holds what each cell shows. `inputs` holds what was \
-             entered, such as the formula, for cells where that differs.",
+             entered, such as the formula, for cells where that differs. Reading one SELECT cell \
+             also lists its options.",
             true,
             &["table"],
             json!({
@@ -155,8 +157,9 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "write_cells",
-            "Write a block of cells. Returns formula results, current errors and new_errors \
-             for cells where an error appeared or changed.",
+            "Write a block of cells. In a SELECT dropdown, write an available option to pick it, \
+             or an empty string to clear the choice. Returns formula results, current errors and \
+             new_errors for cells where an error appeared or changed.",
             false,
             &["table", "start", "rows"],
             json!({
@@ -575,6 +578,23 @@ fn read(app: &App, a: Read) -> Reply {
             out["rows"] = json!([]);
             return out;
         };
+        if r.is_single()
+            && let Some(list) = calc.choices(r.min)
+        {
+            out["options"] = json!(
+                list.items
+                    .iter()
+                    .take(READ_LIMIT as usize)
+                    .map(|item| item.label())
+                    .collect::<Vec<_>>()
+            );
+            if list.items.len() > READ_LIMIT as usize {
+                out["option_count"] = json!(list.items.len());
+            }
+            if list.missing {
+                out["missing_choice"] = json!(true);
+            }
+        }
         let last = r.max.row;
         r.max.row = last.min(r.min.row + (READ_LIMIT / r.cols()).max(1) - 1);
         let (mut inputs, mut styles) = (Map::new(), Map::new());
@@ -628,7 +648,8 @@ fn block(start: Pos, rows: &Rows) -> Result<Option<Rect>, String> {
     Ok(Some(Rect::new(start, max)))
 }
 
-fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) {
+fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
+    let mut picks = Picks::default();
     for (r, row) in rows.iter().enumerate() {
         for (c, value) in row.iter().enumerate() {
             let input = match value {
@@ -637,9 +658,13 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) {
                 Json::Bool(b) => b.to_string().to_uppercase(),
                 other => other.to_string(),
             };
-            sheet.enter(Pos::new(start.col + c as u32, start.row + r as u32), &input);
+            let p = Pos::new(start.col + c as u32, start.row + r as u32);
+            picks.enter(sheet, p, &input);
         }
     }
+    picks.apply(sheet, now_serial()).map_err(|(p, input)| {
+        format!("{input:?} isn’t an option for {p}. Read {p} to see its options.")
+    })
 }
 
 fn table_info(app: &App, doc: &Doc) -> Json {
@@ -722,7 +747,7 @@ fn create(app: &mut App, a: Create, tx: &mut Tx) -> Reply {
     let wrote = block(start, &a.rows)?;
     let mut sheet = Sheet::default();
     sheet.header = a.header;
-    enter(&mut sheet, start, &a.rows);
+    enter(&mut sheet, start, &a.rows)?;
     app.add_doc(a.title.trim(), sheet);
     let id = app.docs[0].id.clone();
     if place != LOCAL {
@@ -738,8 +763,10 @@ fn write(app: &mut App, a: Write, tx: &mut Tx) -> Reply {
     let i = find(app, &a.table)?;
     let start = cell(&a.start)?;
     let wrote = block(start, &a.rows)?;
+    let mut sheet = app.docs[i].sheet.clone();
+    enter(&mut sheet, start, &a.rows)?;
     let before = previous_errors(app, i);
-    app.change_at(i, tx, |s| enter(s, start, &a.rows));
+    app.change_at(i, tx, |s| *s = sheet);
     report(app, &a.table, wrote, before)
 }
 
