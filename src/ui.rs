@@ -449,6 +449,23 @@ fn groups(app: &App, t: &Theme, today: f64) -> Vec<El> {
     list
 }
 
+/// Rune snaps box edges to device pixels. Keep the arms whole pixels wide and
+/// meet at the centre without painting over it twice during the crossfade.
+#[cfg(not(target_arch = "wasm32"))]
+fn plus(ink: Color) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .shape_with(move |[w, h], scale| {
+            let stroke = (1.4 * scale).round().max(1.0) / scale;
+            let arm = (5.5 * scale).round() / scale;
+            let r = stroke / 2.0;
+            let (x, y) = (w / 2.0 - r, h / 2.0 - r);
+            rune::Shape::new()
+                .rounded_rect([x - arm, y, 2.0 * arm + stroke, stroke], r, ink)
+                .rounded_rect_corners([x, y - arm, stroke, arm], [r, r, 0.0, 0.0], ink)
+                .rounded_rect_corners([x, y + stroke, stroke, arm], [0.0, 0.0, r, r], ink)
+        })
+}
+
 /// A drive with one folder shows its tables directly. With more, each folder has a heading.
 #[cfg(not(target_arch = "wasm32"))]
 fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -> El {
@@ -572,12 +589,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
                 .group_opacity(1.0, 0.0),
         );
     }
-    let add = add.child(
-        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .center()
-            .group_opacity(0.0, 1.0)
-            .child(icon(&icons::PLUS, 17.0).color(ink)),
-    );
+    let add = add.child(plus(ink).group_opacity(0.0, 1.0));
     let add = if app.link.dragging { add.inert() } else { add };
     let targets = places.to_vec();
     head = head.child(add.on_press(move |s: &mut App, tx: &mut Tx| {
