@@ -1578,14 +1578,14 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
                         .color(t.text),
                 )
                 .child(line(
-                    "Connected apps can create, read, and edit your tables.".into(),
+                    "Connected apps can create, read, and edit tables in all locations, even hidden ones.".into(),
                     t.muted,
                 )),
         )
         .child(el().w_full().h(hair).fill(t.edge));
     if app.connect.agents.is_empty() {
         list = list.child(line(
-            "Install the Claude or ChatGPT desktop app to connect it here.".into(),
+            "Install Claude or ChatGPT in Applications, then open this panel again.".into(),
             t.muted,
         ));
     }
@@ -1638,13 +1638,21 @@ fn agents(app: &App, t: &Theme, hair: f32) -> El {
                 .child(act),
         );
     }
-    panel(t)
+    let panel = panel(t)
         .key("agents-panel")
         .role("dialog")
-        .label("Connect Claude or ChatGPT")
-        .anchored("agents", Side::Top, Align::Start, 6.0)
+        .label("Connect to AI")
         .on_escape(|s: &mut App, _| s.popover = None)
-        .child(list)
+        .child(list);
+    if app.sidebar && !app.connect.agents.is_empty() {
+        panel.above("agents", 6.0)
+    } else {
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .child(panel)
+    }
 }
 
 /// The active cell's colour of the kind a popover changes.

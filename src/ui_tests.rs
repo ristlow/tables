@@ -772,6 +772,47 @@ mod agent {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn the_app_menu_opens_connections_without_a_sidebar_button() {
+    let item = crate::menus()
+        .into_iter()
+        .find(|item| item.item_id() == "agents")
+        .unwrap();
+    assert_eq!(item.location(), &rune::MenuLocation::App);
+
+    let mut w = Window::open();
+    let home = std::env::temp_dir().join(format!("tables-menu-{}", std::process::id()));
+    let apps = home.join("Applications");
+    let dir = apps.join("ChatGPT.app/Contents");
+    std::fs::remove_dir_all(&home).ok();
+    let connect = crate::connect::Connect::new(home.clone(), vec![apps], "/Apps/Tables".into());
+    w.rt.update(|s, _| s.connect = connect);
+    w.rt.update(|s, tx| assert!(item.invoke(s, tx)));
+    w.frames(3);
+    assert!(w.rt.find("agents").is_none());
+    let center = w.rt.find("popover-scrim").unwrap();
+    assert_eq!(w.rt.find("agents-panel"), Some(center));
+    w.press(Key::Escape, Mods::NONE);
+    assert!(w.rt.find("agents-panel").is_none());
+
+    // Installing an app after launch only takes another look in the menu.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Info.plist"), "<string>com.openai.codex</string>").unwrap();
+    w.click("hide-sidebar");
+    w.rt.update(|s, tx| assert!(item.invoke(s, tx)));
+    w.frames(3);
+    assert!(!w.rt.state.sidebar);
+    assert_eq!(w.rt.find("agents-panel"), Some(center));
+    assert!(w.rt.find("connect-ChatGPT").is_some());
+    assert!(!home.join(".codex/config.toml").exists());
+    w.click_cell("B4");
+    assert!(w.rt.find("agents-panel").is_none());
+    w.click("show-sidebar");
+    assert!(w.rt.find("agents").is_some());
+    std::fs::remove_dir_all(&home).ok();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_press_connects_an_installed_app_and_another_disconnects_it() {

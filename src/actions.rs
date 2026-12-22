@@ -173,8 +173,6 @@ impl App {
             }
             #[cfg(unix)]
             "agents" => {
-                // The panel opens from the sidebar.
-                self.sidebar = true;
                 self.connect.look();
                 self.popover = Some(Popover::Agents);
                 return true;

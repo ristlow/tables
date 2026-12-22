@@ -67,12 +67,14 @@ fn leave(s: &mut App, tx: &mut Tx) {
 #[cfg(not(target_arch = "wasm32"))]
 fn menus() -> Vec<MenuItem<App>> {
     macro_rules! item {
-        ($menu:literal, $title:literal, $id:literal) => {
+        ($title:literal, $id:literal) => {
             MenuItem::new($title, |s: &mut App, tx: &mut Tx| {
                 s.command($id, tx);
             })
             .id($id)
-            .menu($menu)
+        };
+        ($menu:literal, $title:literal, $id:literal) => {
+            item!($title, $id).menu($menu)
         };
         ($menu:literal, $title:literal, $id:literal, $keys:literal) => {{
             let item = item!($menu, $title, $id);
@@ -86,7 +88,9 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("File", "New Table", "new", "cmd+n"),
         item!("File", "Import CSV…", "import", "cmd+o"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
+        #[cfg(all(unix, not(target_os = "macos")))]
         MenuItem::separator().menu("File"),
+        #[cfg(all(unix, not(target_os = "macos")))]
         item!("File", "Connect Claude or ChatGPT…", "agents"),
         item!("Format", "Bold", "bold", "cmd+b"),
         item!("Format", "Italic", "italic", "cmd+i"),
@@ -115,7 +119,11 @@ fn menus() -> Vec<MenuItem<App>> {
     if cfg!(target_os = "macos") {
         // Without a menu named, it goes under About in the app's own.
         let updates = MenuItem::new("Check for Updates…", |s: &mut App, _| s.updates.check());
-        return std::iter::once(updates).chain(items).collect();
+        let agents = item!("Connect to AI…", "agents");
+        return [updates, MenuItem::separator(), agents]
+            .into_iter()
+            .chain(items)
+            .collect();
     }
     items
 }

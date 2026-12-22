@@ -32,6 +32,8 @@ Tables uses a folder called `Tables` in iCloud Drive. On other drives, you can a
 
 Tables speaks [MCP](https://modelcontextprotocol.io), so an agent can read, create and edit your tables while you watch. Command-Z takes back an agent's edits one step at a time, and agents can't delete a table.
 
+Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGPT, then restart that app. Tables also shows a shortcut in the sidebar when it finds a supported app in Applications. Connected apps can work with tables in every location, including ones hidden in the sidebar.
+
 To add Tables to Claude Code:
 
 ```bash
