@@ -285,6 +285,46 @@ fn select_reads_ranges_in_order_and_evaluates_each_rows_expressions() {
 }
 
 #[test]
+fn select_sorts_by_a_shared_list_and_keeps_stale_and_blank_picks_last() {
+    let mut s = sheet(&[
+        ("D1", "Todo"),
+        ("D2", "In Progress"),
+        ("D3", "Done"),
+        ("D4", "Dropped"),
+    ]);
+    for r in 0..6 {
+        let formula = if r == 1 {
+            "=SELECT($D$1:$D$4)"
+        } else {
+            "=SELECT(D1:D4)"
+        };
+        s.enter(Pos::new(0, r), formula);
+        s.enter(Pos::new(1, r), &r.to_string());
+    }
+    let c = calc(&s);
+    let list = &c.choices(pos("A1")).unwrap().items;
+    for (r, i) in [(0, 2), (1, 1), (2, 3), (4, 0), (5, 1)] {
+        s.choose(Pos::new(0, r), Some(&list[i]));
+    }
+    s.enter(pos("D4"), "");
+    let sorted = |s: &Sheet, desc| {
+        let order = calc(s).sort_order(rect("A1:B6"), 0, desc);
+        let mut copy = s.clone();
+        copy.sort(&order);
+        (0..6)
+            .map(|r| copy.input(Pos::new(1, r)).to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sorted(&s, false), ["4", "1", "5", "0", "2", "3"]);
+    assert_eq!(sorted(&s, true), ["0", "1", "5", "4", "2", "3"]);
+    // A mix of lists or ordinary values falls back to the usual comparison.
+    s.enter(pos("A6"), "=SELECT(\"In Progress\",\"Todo\",\"Done\")");
+    assert_eq!(sorted(&s, false), ["0", "2", "1", "5", "4", "3"]);
+    s.enter(pos("A6"), "Apple");
+    assert_eq!(sorted(&s, false), ["5", "0", "2", "1", "4", "3"]);
+}
+
+#[test]
 fn select_keeps_numbers_and_text_distinct_and_moves_with_its_row() {
     let mut s = sheet(&[
         ("A1", "2"),

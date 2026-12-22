@@ -65,6 +65,16 @@ impl Choices {
         }
     }
 
+    pub fn same_options(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.items, &other.items)
+            || (self.items.len() == other.items.len()
+                && self
+                    .items
+                    .iter()
+                    .zip(other.items.iter())
+                    .all(|(a, b)| a.matches(b)))
+    }
+
     pub fn picked(&self) -> Option<&Choice> {
         self.selected.map(|i| &self.items[i])
     }

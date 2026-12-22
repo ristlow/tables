@@ -11,6 +11,8 @@ use super::date;
 pub enum ErrorKind {
     Div0,
     Value,
+    SelectEmpty,
+    SelectNested,
     Ref,
     Name,
     Num,
@@ -20,7 +22,8 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub const ALL: [Self; 8] = [
+    /// The distinct spellings that can appear in a formula.
+    pub const LITERALS: [Self; 8] = [
         Self::Div0,
         Self::Value,
         Self::Ref,
@@ -34,7 +37,7 @@ impl ErrorKind {
     pub fn text(self) -> &'static str {
         match self {
             Self::Div0 => "#DIV/0!",
-            Self::Value => "#VALUE!",
+            Self::Value | Self::SelectEmpty | Self::SelectNested => "#VALUE!",
             Self::Ref => "#REF!",
             Self::Name => "#NAME?",
             Self::Num => "#NUM!",
@@ -48,6 +51,8 @@ impl ErrorKind {
         match self {
             Self::Div0 => "This formula divides by zero.",
             Self::Value => "A value in this formula is the wrong type.",
+            Self::SelectEmpty => "SELECT needs at least one option.",
+            Self::SelectNested => "SELECT must be the whole formula.",
             Self::Ref => "This formula refers to a cell that no longer exists.",
             Self::Name => "This formula uses a name Tables doesn’t know.",
             Self::Num => "This formula’s result isn’t a valid number.",

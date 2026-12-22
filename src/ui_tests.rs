@@ -157,6 +157,49 @@ impl Window {
 }
 
 #[test]
+fn select_opens_on_an_empty_cell_click_and_double_click_edits_the_formula() {
+    let mut w = Window::blank();
+    w.rt.window_focus(true);
+    let formula = "=SELECT(\"Todo\",\"Done\")";
+    w.keys(formula);
+    w.keys("\n");
+    let (x, y) = w.at("A1");
+    w.rt.pointer_move(x, y);
+    w.rt.pointer_down(x, y);
+    w.frames(1);
+    w.rt.pointer_up(x, y);
+    w.frames(2);
+    assert!(w.rt.state.picking());
+    assert!(w.rt.find("choices").is_some());
+    w.rt.update(|_, tx| assert_eq!(tx.focused(), Some("cell-input")));
+    let frame = w.rt.frame_snapshot(1.0 / 60.0);
+    assert!(
+        frame
+            .snapshot
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, rune::PaintCommand::Caret { .. }))
+    );
+    w.rt.pointer_down(x, y);
+    w.frames(1);
+    w.rt.pointer_up(x, y);
+    w.frames(2);
+    assert!(!w.rt.state.picking());
+    assert_eq!(w.rt.state.input.text, formula);
+    assert!(w.rt.find("choices").is_none());
+    w.press(Key::Escape, Mods::NONE);
+    w.frames(40);
+    w.drag(w.at("A1"), w.at("B2"));
+    assert_eq!(w.selected(), "A1:B2");
+    assert!(!w.rt.state.picking());
+    w.click_cell("A1");
+    w.keys("do\n");
+    assert_eq!(w.shown("A1"), "Done");
+    w.click_cell("A1");
+    assert!(w.rt.state.editing.is_none());
+}
+
+#[test]
 fn select_filters_and_commits_only_an_option() {
     let mut w = Window::blank();
     w.keys("=select(\"Todo\",\"Doing\",\"Done\")\n");
@@ -251,6 +294,21 @@ fn select_scrolls_to_the_highlight_and_filters_a_long_list() {
 }
 
 #[test]
+fn select_can_copy_an_empty_dropdown_after_clicking_it() {
+    let mut w = Window::blank();
+    w.keys("=SELECT(1,2)\n");
+    w.click_cell("A1");
+    assert!(w.rt.state.picking());
+    w.cmd('c');
+    assert!(!w.rt.state.picking());
+    let text = w.rt.state.clip.as_ref().unwrap().text.clone();
+    w.click_cell("B1");
+    w.rt.paste(&text);
+    w.frames(2);
+    assert_eq!(w.input("B1"), "=SELECT(1,2)");
+}
+
+#[test]
 fn select_checks_the_whole_paste_and_copies_the_picked_value() {
     let mut w = Window::blank();
     let formula = "=SELECT(\"Red\",\"Green\")";
@@ -318,7 +376,7 @@ fn select_reopens_with_its_formula_and_choice() {
     w.drag(w.at("A1"), w.at("A3"));
     w.keys(")\n");
     w.click_cell("B1");
-    w.keys("\n");
+    assert!(w.rt.state.picking());
     w.press(Key::Down, Mods::NONE);
     w.keys("\n");
     assert_eq!(w.shown("B1"), "Apricot");
@@ -333,6 +391,12 @@ fn select_reopens_with_its_formula_and_choice() {
     w.keys("Grape\n");
     assert_eq!(w.shown("B1"), "Pear");
     assert!(w.rt.state.calc.choices(pos("B1")).unwrap().missing);
+    w.click_cell("B1");
+    assert!(w.rt.find("error").is_some());
+    w.click("pick-B1");
+    w.click("select-option-2");
+    assert_eq!(w.shown("B1"), "Grape");
+    assert!(w.rt.find("error").is_none());
 }
 
 #[test]
@@ -769,6 +833,157 @@ mod agent {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn select_reports_removed_values_even_when_editing_only_the_source() {
+        let mut w = Window::blank();
+        let dropdown = |choice: &str| json!({"formula":"=SELECT($A$1:$A$2)", "choice":choice});
+        let created = w
+            .agent(
+                "create_table",
+                json!({
+                    "title":"Names", "rows":[["Bo", dropdown("Bo")], ["Ann", dropdown("Ann")],
+                        [null, dropdown("Bo"), "=COUNTIF(B1:B3,\"Bo\")"]]
+                }),
+            )
+            .unwrap();
+        let id = &created["id"];
+        assert_eq!(created["results"]["C3"], "2");
+        assert!(created.get("missing_choices").is_none());
+        let rename = w
+            .agent(
+                "write_cells",
+                json!({"table":id, "start":"A1", "rows":[["Bob"]]}),
+            )
+            .unwrap();
+        assert_eq!(rename["missing_choices"], json!({"B1":"Bo", "B3":"Bo"}));
+        assert_eq!(rename["new_errors"], json!({}));
+        let read = w
+            .agent("read_table", json!({"table":id,"range":"B2:C3"}))
+            .unwrap();
+        assert_eq!(read["rows"], json!([["Ann", ""], ["Bo", "2"]]));
+        assert_eq!(
+            read["options_by_cell"],
+            json!({"B2":["Bob","Ann"], "B3":["Bob","Ann"]})
+        );
+        assert_eq!(read["missing_choices"], json!({"B3":"Bo"}));
+        let bad = w
+            .agent(
+                "write_cells",
+                json!({"table":id,"start":"B1","rows":[
+                    [dropdown("Bob")], [dropdown("Banana")]
+                ]}),
+            )
+            .unwrap_err();
+        assert!(bad.contains("B2"));
+        let read = w
+            .agent("read_table", json!({"table":id,"range":"B1"}))
+            .unwrap();
+        assert_eq!(read["options"], json!(["Bob", "Ann"]));
+        assert_eq!(read["missing_choice"], true);
+        assert_eq!(read["rows"], json!([["Bo"]]));
+        let repaired = w
+            .agent(
+                "write_cells",
+                json!({"table":id, "start":"B1",
+            "rows":[[dropdown("Bob")], [null], ["Bob"]]}),
+            )
+            .unwrap();
+        assert!(repaired.get("missing_choices").is_none());
+    }
+
+    #[test]
+    fn select_explains_formula_errors_and_validates_initial_choices() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let out = w.agent("write_cells", json!({"table":id,"start":"A1","rows":[[
+            "=SELECT()", "=IF(TRUE,SELECT(1),0)", "=IF(FALSE,SELECT(2),0)", "=SELECT(1, SELECT(2))"
+        ]]})).unwrap();
+        assert_eq!(
+            out["errors"]["A1"],
+            "#VALUE! SELECT needs at least one option."
+        );
+        for cell in ["B1", "C1", "D1"] {
+            assert_eq!(
+                out["errors"][cell],
+                "#VALUE! SELECT must be the whole formula."
+            );
+        }
+        let pick = |formula: &str, choice| json!({"formula":formula, "choice":choice});
+        for bad in [
+            pick("=SUM(1,2)", json!(1)),
+            pick("=SELECT(1,2)", json!(0)),
+            pick("=SELECT(1,2)", json!(null)),
+            json!({"formula":"=SELECT(1,2)"}),
+            json!({"formula":"=SELECT(1,2)", "choice":1, "other":true}),
+        ] {
+            let error = w
+                .agent(
+                    "write_cells",
+                    json!({"table":id,"start":"A2","rows":[["edited",bad]]}),
+                )
+                .unwrap_err();
+            assert!(error.contains("B2"), "{error}");
+            assert_eq!(w.input("A2"), "");
+        }
+        let out = w
+            .agent(
+                "write_cells",
+                json!({"table":id,"start":"A2","rows":[[
+                    pick("=select(3,5)",json!(3)), pick("=SELECT(TRUE,FALSE)",json!(false)),
+                    "=A2*2", "=IF(B2,1,2)"
+                ]]}),
+            )
+            .unwrap();
+        assert_eq!(
+            out["results"],
+            json!({"A2":"3","B2":"FALSE","C2":"6","D2":"2"})
+        );
+        w.cmd('z');
+        assert_eq!(w.input("A2"), "");
+        assert_eq!(w.input("B2"), "");
+    }
+
+    #[test]
+    fn select_bounds_long_option_lists_without_hiding_outdated_picks() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        w.rt.update(|s, tx| {
+            s.change(tx, |sheet| {
+                for r in 0..50 {
+                    sheet.enter(Pos::new(0, r), &r.to_string());
+                }
+            })
+        });
+        let rows = vec![json!([{"formula":"=SELECT($A$1:$A$50)","choice":0}]); 102];
+        w.agent(
+            "write_cells",
+            json!({"table":id, "start":"B1", "rows":rows}),
+        )
+        .unwrap();
+        let edited = w
+            .agent(
+                "write_cells",
+                json!({"table":id, "start":"A1", "rows":[[99]]}),
+            )
+            .unwrap();
+        assert_eq!(edited["missing_choices"].as_object().unwrap().len(), 100);
+        assert_eq!(edited["missing_choice_count"], 102);
+        let read = w
+            .agent("read_table", json!({"table":id,"range":"B1:B102"}))
+            .unwrap();
+        assert_eq!(
+            read["options_by_cell"]["B100"].as_array().unwrap().len(),
+            50
+        );
+        assert_eq!(read["option_counts"], json!({"B101":50,"B102":50}));
+        assert_eq!(read["missing_choices"]["B102"], "0");
+        let last = w
+            .agent("read_table", json!({"table":id,"range":"B102"}))
+            .unwrap();
+        assert_eq!(last["options"].as_array().unwrap().len(), 50);
+        assert_eq!(last["missing_choice"], true);
+    }
 
     #[test]
     fn select_only_accepts_listed_choices_from_an_agent() {

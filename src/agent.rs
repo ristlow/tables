@@ -39,8 +39,9 @@ pub fn instructions() -> String {
          A:A. Use formulas for anything computed, so the table stays live. Right after \
          create_table, call open_table, so the person watches it take shape. The title already \
          shows above the cells, so leave it out of them. After an edit, check new_errors for \
-         formula errors that appeared or changed. There are no charts, merged cells, or formulas \
-         that read other tables. Functions: {}.",
+         formula errors that appeared or changed. Check missing_choices for values no longer in \
+         their SELECT lists. They still count in formulas. There are no charts, merged cells, \
+         or formulas that read other tables. Functions: {}.",
         names.join(", ")
     )
 }
@@ -49,7 +50,19 @@ pub fn tools() -> Vec<Json> {
     let table = json!({"type": "string", "description": "The table's id, from list_tables or create_table."});
     let rows = json!({
         "type": "array",
-        "items": {"type": "array", "items": {"type": ["string", "number", "boolean", "null"]}},
+        "items": {"type": "array", "items": {"anyOf": [
+            {"type": ["string", "number", "boolean", "null"]},
+            {
+                "type": "object",
+                "description": "Set a SELECT formula and its initial choice in one cell.",
+                "required": ["formula", "choice"],
+                "properties": {
+                    "formula": {"type": "string", "description": "A dropdown formula such as =SELECT($A$2:$A$6)."},
+                    "choice": {"type": ["string", "number", "boolean"], "description": "One of the options, or an empty string to leave it blank."}
+                },
+                "additionalProperties": false
+            }
+        ]}},
         "description": "Rows of cells, entered as if typed. \"=SUM(B2:B9)\" is a formula; \"$1,200\", \
             \"12%\" and \"2026-03-01\" also set the cell's format. Start text with ' to keep it as \
             text. null leaves a cell as it is and \"\" empties it."
@@ -121,7 +134,8 @@ pub fn tools() -> Vec<Json> {
             "read_table",
             "Read a table's cells. `rows` holds what each cell shows. `inputs` holds what was \
              entered, such as the formula, for cells where that differs. Reading one SELECT cell \
-             also lists its options.",
+             returns `options`. Ranges include `options_by_cell`. Check `missing_choices` for \
+             outdated values. If `option_counts` lists a shortened dropdown, read its cell alone.",
             true,
             &["table"],
             json!({
@@ -158,7 +172,8 @@ pub fn tools() -> Vec<Json> {
         tool(
             "write_cells",
             "Write a block of cells. In a SELECT dropdown, write an available option to pick it, \
-             or an empty string to clear the choice. Returns formula results, current errors and \
+             or an empty string to clear the choice. Set formula and choice together in a cell \
+             object to create a dropdown with a value. Returns results, missing_choices, errors and \
              new_errors for cells where an error appeared or changed.",
             false,
             &["table", "start", "rows"],
@@ -203,8 +218,9 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "sort_rows",
-            "Sort rows by one column. Returns the sorted range and new_errors. Existing errors \
-             that move with their rows don't count as new.",
+            "Sort rows by one column. A shared SELECT list sorts in option order. Returns the \
+             sorted range and new_errors. Existing errors that move with their rows don't count \
+             as new.",
             false,
             &["table", "column"],
             json!({
@@ -578,23 +594,6 @@ fn read(app: &App, a: Read) -> Reply {
             out["rows"] = json!([]);
             return out;
         };
-        if r.is_single()
-            && let Some(list) = calc.choices(r.min)
-        {
-            out["options"] = json!(
-                list.items
-                    .iter()
-                    .take(READ_LIMIT as usize)
-                    .map(|item| item.label())
-                    .collect::<Vec<_>>()
-            );
-            if list.items.len() > READ_LIMIT as usize {
-                out["option_count"] = json!(list.items.len());
-            }
-            if list.missing {
-                out["missing_choice"] = json!(true);
-            }
-        }
         let last = r.max.row;
         r.max.row = last.min(r.min.row + (READ_LIMIT / r.cols()).max(1) - 1);
         let (mut inputs, mut styles) = (Map::new(), Map::new());
@@ -618,6 +617,7 @@ fn read(app: &App, a: Read) -> Reply {
         out["range"] = json!(r.to_string());
         out["rows"] = json!(rows);
         out["inputs"] = Json::Object(inputs);
+        read_options(&mut out, sheet, calc, r);
         if a.styles {
             out["styles"] = Json::Object(styles);
         }
@@ -630,6 +630,43 @@ fn read(app: &App, a: Read) -> Reply {
         }
         out
     }))
+}
+
+/// Only include the dropdowns on this page. Bound the total number of labels so
+/// a filled-down list can't multiply a large range by itself.
+fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
+    let mut options_left = READ_LIMIT as usize;
+    for p in r.iter() {
+        let Some(list) = calc.choices(p) else {
+            continue;
+        };
+        let key = p.to_string();
+        let n = list.items.len().min(options_left);
+        options_left -= n;
+        let options = json!(
+            list.items[..n]
+                .iter()
+                .map(|item| item.label())
+                .collect::<Vec<_>>()
+        );
+        if r.is_single() {
+            out["options"] = options;
+            if n < list.items.len() {
+                out["option_count"] = json!(list.items.len());
+            }
+            if list.missing {
+                out["missing_choice"] = json!(true);
+            }
+        } else {
+            out["options_by_cell"][&key] = options;
+            if n < list.items.len() {
+                out["option_counts"][&key] = json!(list.items.len());
+            }
+        }
+        if list.missing {
+            out["missing_choices"][&key] = json!(calc.display(sheet, p));
+        }
+    }
 }
 
 /// The cells `rows` covers from `start`, or `None` when there are none.
@@ -652,19 +689,41 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
     let mut picks = Picks::default();
     for (r, row) in rows.iter().enumerate() {
         for (c, value) in row.iter().enumerate() {
-            let input = match value {
-                Json::Null => continue,
-                Json::String(s) => tidy(s),
-                Json::Bool(b) => b.to_string().to_uppercase(),
-                other => other.to_string(),
-            };
             let p = Pos::new(start.col + c as u32, start.row + r as u32);
-            picks.enter(sheet, p, &input);
+            match value {
+                Json::Null => continue,
+                Json::Object(fields) => {
+                    let (Some(Json::String(formula)), Some(choice)) =
+                        (fields.get("formula"), fields.get("choice"))
+                    else {
+                        return Err(format!("Give {p} a SELECT formula and a choice."));
+                    };
+                    if fields.len() != 2 {
+                        return Err(format!("Only formula and choice are allowed in {p}."));
+                    }
+                    sheet.enter(p, &tidy(formula));
+                    let choice = literal(choice, p)?;
+                    if !picks.pick(sheet, p, &choice) {
+                        return Err(format!("{p} needs a SELECT formula to set a choice."));
+                    }
+                }
+                Json::String(s) => picks.enter(sheet, p, &tidy(s)),
+                other => picks.enter(sheet, p, &literal(other, p)?),
+            }
         }
     }
     picks.apply(sheet, now_serial()).map_err(|(p, input)| {
         format!("{input:?} isn’t an option for {p}. Read {p} to see its options.")
     })
+}
+
+fn literal(value: &Json, p: Pos) -> Result<String, String> {
+    match value {
+        Json::String(s) => Ok(s.clone()),
+        Json::Bool(b) => Ok(b.to_string().to_uppercase()),
+        Json::Number(n) => Ok(n.to_string()),
+        _ => Err(format!("Use text, a number or a boolean in {p}.")),
+    }
 }
 
 fn table_info(app: &App, doc: &Doc) -> Json {
@@ -730,6 +789,14 @@ fn report(app: &App, id: &str, wrote: Option<Rect>, before: Errors) -> Reply {
             out["errors"] = Json::Object(all);
         }
         out["new_errors"] = Json::Object(new);
+        let mut missing = calc.missing_choices();
+        for p in missing.by_ref().take(REPORT_LIMIT) {
+            out["missing_choices"][p.to_string()] = json!(calc.display(sheet, p));
+        }
+        let more = missing.count();
+        if more > 0 {
+            out["missing_choice_count"] = json!(REPORT_LIMIT + more);
+        }
         out
     }))
 }

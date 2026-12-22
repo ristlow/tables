@@ -1318,8 +1318,16 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
                 }
             })
     };
-    let error = match app.calc.values().get(&sel.active).map(|c| &c.value) {
-        Some(Value::Err(e)) if app.editing.is_none() => Some(e.explain()),
+    let issue = match app.calc.values().get(&sel.active).map(|c| &c.value) {
+        Some(Value::Err(e)) if app.editing.is_none() => Some((e.explain(), t.danger)),
+        _ if (app.editing.is_none() || app.picking())
+            && app
+                .calc
+                .choices(sel.active)
+                .is_some_and(|list| list.missing) =>
+        {
+            Some(("Selection no longer in list", t.warning))
+        }
         _ => None,
     };
     let mut bar = row()
@@ -1338,12 +1346,12 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
         )
         .child(el().w(hair).h(16.0).fill(t.edge))
         .child(input.grow(1.0).min_w(0.0).h_full().px(10.0));
-    if let Some(e) = error {
+    if let Some((message, color)) = issue {
         bar = bar.child(
-            text(e)
+            text(message)
                 .key("error")
                 .font(font(12.0, 400.0))
-                .color(t.danger)
+                .color(color)
                 .pr(14.0),
         );
     }

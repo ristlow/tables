@@ -744,26 +744,52 @@ impl Calc {
         self.choices.get(&p)
     }
 
+    /// List outdated selections for an agent after an edit anywhere in the table.
+    #[cfg(unix)]
+    pub fn missing_choices(&self) -> impl Iterator<Item = Pos> {
+        self.choices
+            .iter()
+            .filter_map(|(&p, list)| list.missing.then_some(p))
+    }
+
     /// Order rows by one column's current values. Empty cells always sort last.
     pub fn sort_order(&self, region: Rect, col: u32, descending: bool) -> RowOrder {
         let mut rows: Vec<_> = (region.min.row..=region.max.row)
             .map(|row| {
-                let cell = self.values.get(&Pos::new(col, row));
-                (row, cell.map_or(&Value::Empty, |c| &c.value))
+                let p = Pos::new(col, row);
+                let value = self.values.get(&p).map_or(&Value::Empty, |c| &c.value);
+                (row, value, self.choices(p))
             })
             .collect();
-        rows.sort_by(|&(_, a), &(_, b)| {
-            let empty = |v: &Value| *v == Value::Empty;
-            empty(a).cmp(&empty(b)).then_with(|| {
-                if descending {
-                    b.compare(a)
-                } else {
-                    a.compare(b)
-                }
+        // Decide once for the whole column. Comparing some pairs by value and others
+        // by list position would give an inconsistent order for mixed columns.
+        let by_choice = rows
+            .iter()
+            .find_map(|&(_, _, list)| list)
+            .is_some_and(|first| {
+                rows.iter().all(|&(_, value, list)| match list {
+                    Some(list) => first.same_options(list),
+                    None => *value == Value::Empty,
+                })
+            });
+        rows.sort_by(|&(_, a, left), &(_, b, right)| {
+            // Outdated picks follow the listed options, then blanks, in either direction.
+            let group = |v: &Value, list: Option<&Choices>| {
+                (
+                    *v == Value::Empty,
+                    by_choice && list.is_some_and(|l| l.missing),
+                )
+            };
+            group(a, left).cmp(&group(b, right)).then_with(|| {
+                let order = match (left, right) {
+                    (Some(l), Some(r)) if by_choice && !l.missing => l.selected.cmp(&r.selected),
+                    _ => a.compare(b),
+                };
+                if descending { order.reverse() } else { order }
             })
         });
         let mut destination = vec![0; rows.len()];
-        for (i, (from, _)) in rows.into_iter().enumerate() {
+        for (i, (from, _, _)) in rows.into_iter().enumerate() {
             destination[(from - region.min.row) as usize] = region.min.row + i as u32;
         }
         RowOrder {

@@ -30,11 +30,13 @@ Tables uses a folder called `Tables` in iCloud Drive. On other drives, you can a
 
 ## Dropdowns
 
-Enter `=SELECT("Todo", "In progress", "Done")` in a cell. Click its arrow or start typing to narrow the list. Use the arrow keys and Return to choose, or Escape to cancel. Delete clears a choice. Double-click the cell or use the formula bar to edit the list.
+Enter `=SELECT("Todo", "In Progress", "Done")` in a cell. Click **Select…** to see the options and start typing to narrow the list. Use the arrow keys and Return to choose, or Escape to cancel. Click the arrow to change a choice or press Delete to clear it. Double-click the cell or use the formula bar to edit the list.
 
 Use `=SELECT(A1:A12)` to take the options from other cells. The list updates as you edit them and skips blanks and duplicates. You can mix the two forms, as in `=SELECT("None", $A$1:$A$12)`. The dollar signs keep the range fixed when you fill down.
 
 The cell counts as blank until you pick an option. Other formulas use the value you picked, so `=COUNTIF(B2:B20, "Done")` counts finished tasks. If a choice disappears from the list, Tables keeps your value and shows a warning.
+
+Sorting a column of dropdowns with the same options follows their list order. Outdated choices follow the listed options, then blanks. A column with different lists or a mix of dropdowns and other values uses the usual sort order.
 
 ## Connecting Your Agents
 
@@ -44,7 +46,9 @@ Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGP
 
 `list_tables` includes visible locations, even empty ones, and each table’s last edit time. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
 
-Use `read_table` on one dropdown cell to see its `options`. Use `write_cells` to pick one or send an empty string to clear the choice. An invalid choice leaves the entire edit unapplied.
+Use `read_table` on one dropdown cell to see its `options`, or read a range for `options_by_cell`. A read includes up to 5,000 option labels. If any lists are shortened, `option_count` or `option_counts` gives their full sizes. Reads and edits flag outdated choices in `missing_choices`, keyed by cell. An edit reports up to 100 across the table and includes `missing_choice_count` if there are more.
+
+In the `rows` passed to `create_table` or `write_cells`, use `{"formula":"=SELECT($A$2:$A$6)","choice":"Todo"}` to create a dropdown with an initial choice. To change it later, write the option itself or an empty string to clear the choice. An invalid choice leaves the entire edit unapplied.
 
 `format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. If a style is invalid, the error points to the field, such as `formats[1].fill` for the second entry, and nothing changes. Command-Z undoes the batch in one step.
 

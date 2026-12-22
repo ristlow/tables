@@ -505,8 +505,6 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         Ok(Value::text(s))
     };
     match name {
-        // A selection belongs to a cell. It must be the outermost formula.
-        "SELECT" => Err(BAD),
         // Totals
         "SUM" => num(a.nums(0)?.iter().sum()),
         "PRODUCT" => {

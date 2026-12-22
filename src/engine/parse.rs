@@ -112,7 +112,7 @@ pub fn tokenize(src: &str) -> (Vec<Token>, bool) {
                 Tok::Str(text)
             }
             b'#' => {
-                let Some(kind) = ErrorKind::ALL
+                let Some(kind) = ErrorKind::LITERALS
                     .into_iter()
                     .find(|k| src[i..].starts_with(k.text()))
                 else {
@@ -272,19 +272,29 @@ pub fn parse(src: &str) -> Result<Expr, ErrorKind> {
         toks: &toks,
         i: 0,
         depth: 0,
+        selects: 0,
     };
     let e = p.binary(0)?;
-    if p.i == toks.len() {
-        Ok(e)
-    } else {
-        Err(ErrorKind::Parse)
+    if p.i != toks.len() {
+        return Err(ErrorKind::Parse);
     }
+    // A dropdown belongs to a cell, even when it occurs in an untaken IF branch.
+    if p.selects > 0 {
+        if p.selects != 1 || !matches!(&e, Expr::Call(name, _) if name == "SELECT") {
+            return Err(ErrorKind::SelectNested);
+        }
+        if e.choices().is_none() {
+            return Err(ErrorKind::SelectEmpty);
+        }
+    }
+    Ok(e)
 }
 
 struct Parser<'a> {
     toks: &'a [Token],
     i: usize,
     depth: u32,
+    selects: usize,
 }
 
 /// Deeper nesting than any person types; bounds the parser's and evaluator's recursion.
@@ -363,6 +373,9 @@ impl Parser<'_> {
                 }
             }
             Tok::Name(name) if self.eat(&Tok::Open) => {
+                if name == "SELECT" {
+                    self.selects += 1;
+                }
                 let mut args = Vec::new();
                 if self.eat(&Tok::Close) {
                     return Ok(Expr::Call(name, args));

@@ -132,6 +132,14 @@ impl App {
         }
         let n = e.options.len();
         match ev.key {
+            Key::Command('c' | 'x') if self.input.text.is_empty() => {
+                let cmd = if ev.key == Key::Command('x') {
+                    "cut"
+                } else {
+                    "copy"
+                };
+                return self.command(cmd, tx);
+            }
             Key::Escape => self.cancel_edit(tx),
             Key::Function(2) => self.begin_edit(Place::Cell, None, tx),
             Key::Enter | Key::Tab => {

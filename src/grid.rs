@@ -249,7 +249,21 @@ fn pointer(app: &mut App, d: &mut Drag, tx: &mut Tx, zone: Zone) {
             }
             follow(app, d, p, tx);
         }
-        Phase::Up => app.hold = None,
+        Phase::Up => {
+            // Wait for release so a drag from an empty dropdown still selects a range.
+            if app.hold.take() == Some(Hold::Select)
+                && !d.cancelled
+                && d.clicks == 1
+                && !d.press_mods.shift
+                && app.sel().rect() == Rect::cell(p)
+                && app
+                    .calc
+                    .choices(p)
+                    .is_some_and(|list| list.selected.is_none() && !list.missing)
+            {
+                app.open_picker(p, "", tx);
+            }
+        }
     }
 }
 
@@ -471,6 +485,9 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
                     } else {
                         "Choose a value"
                     };
+                    if cell.choice.is_none() {
+                        texts.push(placeholder(sheet, p, x, y));
+                    }
                     texts.push(
                         el().key(format!("pick-{p}"))
                             .role("button")
@@ -517,8 +534,34 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         && (layer.rows.0..layer.rows.1).contains(&e.pos.row)
     {
         out.push(editor(app, t, layer, e.pos, e.place));
+        if e.place == Place::Picker
+            && app.input.text.is_empty()
+            && sheet.cell(e.pos).is_some_and(|c| c.choice.is_none())
+        {
+            out.push(placeholder(
+                sheet,
+                e.pos,
+                col_x(sheet, e.pos.col),
+                layer.y(e.pos.row),
+            ));
+        }
     }
     out
+}
+
+/// Keep the same pointer target over the empty placeholder after the first click.
+/// Rune can then recognize the second click while the editor has keyboard focus.
+fn placeholder(sheet: &Sheet, p: Pos, x: f32, y: f32) -> El {
+    let zone = if sheet.header && p.row == 0 {
+        Zone::Strip
+    } else {
+        Zone::Body
+    };
+    el().key(format!("placeholder-{p}"))
+        .absolute(x, y)
+        .size(sheet.width(p.col) - PICKER_W, ROW_H)
+        .cursor(Cursor::Text)
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, zone))
 }
 
 /// The same text, alignment and room to spill into for the window and a screenshot.
@@ -860,6 +903,13 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
                 t.muted,
             )
             .expanded(true)
+            .on_input_paste(|s: &mut App, content, tx| {
+                if !s.input.text.is_empty() {
+                    return false;
+                }
+                s.paste(content.text(), tx);
+                true
+            })
             .on_input_change(App::filter_choices);
         if let Some(key) = e.active_option() {
             field = field.active_descendant(key);
