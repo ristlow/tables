@@ -517,14 +517,18 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
         .radius(6.0)
         .child(mark)
         .child(
-            text(title.clone())
-                .key(format!("name-{i}-{parent}"))
-                .font(font(12.0, if nested { 500.0 } else { 600.0 }))
-                .color(ink)
-                .truncate()
-                .help_when_truncated(if app.link.dragging { "" } else { &title })
-                .grow(1.0)
-                .min_w(0.0),
+            text(if nested {
+                title.clone()
+            } else {
+                app.link.heading(i)
+            })
+            .key(format!("name-{i}-{parent}"))
+            .font(font(12.0, if nested { 500.0 } else { 600.0 }))
+            .color(ink)
+            .truncate()
+            .help_when_truncated(if app.link.dragging { "" } else { &title })
+            .grow(1.0)
+            .min_w(0.0),
         );
     if !searching && !app.link.dragging {
         name = name.hover(t.hover).on_press(move |s: &mut App| {

@@ -139,6 +139,28 @@ impl Link {
         groups
     }
 
+    /// Omit a shared organisation in the narrow sidebar. Menus keep the full title.
+    pub fn heading(&self, i: usize) -> String {
+        let p = &self.places[i];
+        if p.root.is_some()
+            && let Some((service, rest)) = p.name.split_once(" - ")
+            && let Some((org, library)) = rest.split_once(" - ")
+            && !library.is_empty()
+        {
+            let prefix = format!("{service} - ");
+            let shared = format!("{prefix}{org} - ");
+            let mut others = self
+                .places
+                .iter()
+                .filter(|q| q.root.is_some() && q.root != p.root && q.name.starts_with(&prefix))
+                .peekable();
+            if others.peek().is_some() && others.all(|q| q.name.starts_with(&shared)) {
+                return format!("{prefix}{library}");
+            }
+        }
+        p.name.clone()
+    }
+
     /// A menu or Recently Deleted needs both names when a drive has several folders.
     pub fn title(&self, i: usize) -> String {
         let p = &self.places[i];
@@ -496,25 +518,6 @@ fn service(folder: &str) -> String {
     }
 }
 
-/// OneDrive drops spaces from library names on disk. Separate the account from its
-/// library as Finder does, keeping codes such as ST1-Project together.
-fn onedrive_name(library: &str) -> String {
-    if library.contains(char::is_whitespace) {
-        return library.into();
-    }
-    let name = library.replacen('-', " - ", 1);
-    let mut shown = String::new();
-    let mut last = ' ';
-    for c in name.chars() {
-        if last.is_lowercase() && (c.is_uppercase() || c.is_ascii_digit()) {
-            shown.push(' ');
-        }
-        shown.push(c);
-        last = c;
-    }
-    shown
-}
-
 /// The roots of the drives on this computer. Looking for them never creates a folder.
 fn drives(home: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
@@ -534,39 +537,81 @@ fn drives(home: &Path) -> Vec<(String, PathBuf)> {
     if dropbox.is_dir() && !others.iter().any(|(n, _)| service(n) == "Dropbox") {
         others.push(("Dropbox".into(), dropbox));
     }
-    let twice = |name: &str| others.iter().filter(|(n, _)| service(n) == name).count() > 1;
-    found.extend(others.iter().map(|(folder, path)| {
-        let name = service(folder);
+    found.extend(others.into_iter().map(|(folder, path)| {
+        let name = service(&folder);
         // Google Drive's own files sit one level down.
         let mine = path.join("My Drive");
-        let root = if name == "Google Drive" && in_cloud_storage(path) && mine.is_dir() {
-            &mine
+        let root = if name == "Google Drive" && in_cloud_storage(&path) && mine.is_dir() {
+            mine
         } else {
             path
         };
-        let shown = match folder.split_once('-') {
-            Some(("OneDrive", account)) if twice(&name) && !account.contains('@') => {
-                // OneDrive can prefix every library with the same long organisation name.
-                // Keep the part that tells them apart in a narrow sidebar.
-                let account = if let Some((org, library)) = account.split_once('-')
-                    && !library.is_empty()
-                    && others
-                        .iter()
-                        .filter(|(n, _)| service(n) == name)
-                        .all(|(n, _)| n.starts_with(&format!("OneDrive-{org}-")))
-                {
-                    library
-                } else {
-                    account
-                };
-                format!("{name} - {}", onedrive_name(account))
-            }
-            Some((_, account)) if twice(&name) => format!("{name} ({account})"),
-            _ => name,
-        };
-        (shown, root.clone())
+        (name, root)
     }));
     found
+}
+
+/// AppKit's path control knows the provider's display name, even when the folder on
+/// disk has lost all its spaces. Like other controls, it belongs on the main thread.
+#[cfg(target_os = "macos")]
+fn drive_title(root: &Path) -> Option<String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSPathControl;
+    use objc2_foundation::NSURL;
+
+    let url = NSURL::from_directory_path(root)?;
+    let path = NSPathControl::new(MainThreadMarker::new()?);
+    path.setURL(Some(&url));
+    let item = path.pathItems().lastObject()?;
+    if item.URL()?.to_file_path()? != root {
+        return None;
+    }
+    Some(item.title().to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn drive_title(_: &Path) -> Option<String> {
+    None
+}
+
+/// One account needs only the service name. For several, use their names in Finder
+/// if they tell the accounts apart. Otherwise keep the actual folder names.
+fn name_accounts(drives: &mut [(String, PathBuf)], title: impl Fn(&Path) -> Option<String>) {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (name, root) in drives {
+        let path = provider_root(root);
+        if in_cloud_storage(path) {
+            groups.entry(name.clone()).or_default().push((name, path));
+        }
+    }
+    for group in groups.into_values().filter(|g| g.len() > 1) {
+        let folder = |path: &Path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let names: Vec<_> = group
+            .iter()
+            .map(|(_, path)| {
+                title(path)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| folder(path))
+            })
+            .collect();
+        let distinct = names.iter().collect::<BTreeSet<_>>().len() == group.len();
+        for ((name, path), shown) in group.into_iter().zip(names) {
+            *name = if distinct { shown } else { folder(path) };
+        }
+    }
+}
+
+fn provider_root(root: &Path) -> &Path {
+    if root.ends_with("My Drive") {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
 }
 
 /// A folder chosen for a drive must actually be on it. Picking the drive itself returns to
@@ -599,11 +644,7 @@ fn drive(dir: &Path) -> Option<&str> {
     if root.ends_with("com~apple~CloudDocs") {
         return Some("iCloud Drive");
     }
-    let root = if root.ends_with("My Drive") {
-        root.parent()?
-    } else {
-        root
-    };
+    let root = provider_root(root);
     if in_cloud_storage(root) || root.ends_with("Dropbox") {
         return root.file_name()?.to_str();
     }
@@ -639,8 +680,9 @@ pub fn start(app: AppHandle<App>) {
     });
     std::thread::spawn(move || {
         if let Some(home) = std::env::home_dir() {
-            let found = drives(&home);
+            let mut found = drives(&home);
             handle.update(move |app, _| {
+                name_accounts(&mut found, drive_title);
                 for (name, root) in found {
                     app.add_drive(root, name);
                 }
@@ -1444,37 +1486,69 @@ mod tests {
     fn two_onedrive_libraries_have_distinct_headings_and_keep_their_own_paths() {
         let home = Shared::new("onedrive");
         let storage = home.0.join("Library/CloudStorage");
-        let first = storage.join("OneDrive-TheSameOrganisation-AnnaSofieØster-Project3");
-        let second = storage.join("OneDrive-TheSameOrganisation-LeoVega-ST1-Project");
+        let first = storage.join("OneDrive-A");
+        let second = storage.join("OneDrive-B");
         std::fs::create_dir_all(&first).unwrap();
-        assert_eq!(drives(&home.0), [("OneDrive".into(), first.clone())]);
+        let mut found = drives(&home.0);
+        name_accounts(&mut found, |_| panic!("A single account needs no lookup"));
+        assert_eq!(found, [("OneDrive".into(), first.clone())]);
         std::fs::create_dir_all(&second).unwrap();
-        let found = drives(&home.0);
-        assert_eq!(
-            found,
-            [
-                ("OneDrive - Anna Sofie Øster - Project 3".into(), first),
-                ("OneDrive - Leo Vega - ST1-Project".into(), second)
-            ]
-        );
+        let mut found = drives(&home.0);
+        let a = "OneDrive - Example university - Anna Sofie Øster - Project 3";
+        let b = "OneDrive - Example university - Leo Vega - ST1-Project";
+        name_accounts(&mut found, |path| {
+            Some(if path == first { a } else { b }.into())
+        });
+        assert_eq!(found, [(a.into(), first), (b.into(), second)]);
+        let mut mac = Mac::new();
+        for (name, root) in found {
+            mac.app.add_drive(root, name);
+        }
+        let link = &mut mac.app.link;
+        assert_eq!(link.heading(1), "OneDrive - Anna Sofie Øster - Project 3");
+        assert_eq!(link.heading(2), "OneDrive - Leo Vega - ST1-Project");
+        assert_eq!(link.title(1), a);
+        assert_eq!(link.title(2), b);
+        link.places[2].name = "OneDrive - Another university - iPhone".into();
+        assert_eq!(link.heading(1), a);
     }
 
     #[test]
-    fn existing_spaces_codes_and_account_addresses_are_left_alone() {
-        assert_eq!(onedrive_name("Design"), "Design");
-        assert_eq!(onedrive_name("IT-M365"), "IT - M365");
-        assert_eq!(onedrive_name("North Hub - Q4"), "North Hub - Q4");
+    fn missing_or_identical_titles_use_the_exact_folder_names() {
         let home = Shared::new("accounts");
         let storage = home.0.join("Library/CloudStorage");
-        let one = storage.join("OneDrive-team-North1@example.com");
-        let two = storage.join("OneDrive-team-South2@example.com");
+        let a = "OneDrive-iPhone15-NASAResearch";
+        let b = "OneDrive-team-North1@example.com";
+        let one = storage.join(a);
+        let two = storage.join(b);
         std::fs::create_dir_all(&one).unwrap();
         std::fs::create_dir_all(&two).unwrap();
+        for title in [None, Some(" "), Some("OneDrive")] {
+            let mut found = drives(&home.0);
+            name_accounts(&mut found, |_| title.map(String::from));
+            assert_eq!(found, [(a.into(), one.clone()), (b.into(), two.clone())]);
+        }
+    }
+
+    #[test]
+    fn the_provider_names_google_drive_but_the_tables_go_in_my_drive() {
+        let home = Shared::new("google");
+        let storage = home.0.join("Library/CloudStorage");
+        let a = storage.join("GoogleDrive-A");
+        let b = storage.join("GoogleDrive-B");
+        for root in [&a, &b] {
+            std::fs::create_dir_all(root.join("My Drive")).unwrap();
+        }
+        let mut found = drives(&home.0);
+        name_accounts(&mut found, |path| {
+            assert!(path == a || path == b);
+            (path == a).then(|| "Google Drive (iPhone15)".into())
+        });
         assert_eq!(
-            drives(&home.0),
+            found,
             [
-                ("OneDrive (team-North1@example.com)".into(), one),
-                ("OneDrive (team-South2@example.com)".into(), two)
+                ("Google Drive (iPhone15)".into(), a.join("My Drive")),
+                ("GoogleDrive-B".into(), b.join("My Drive")),
             ]
         );
     }
