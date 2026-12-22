@@ -496,6 +496,25 @@ fn service(folder: &str) -> String {
     }
 }
 
+/// OneDrive drops spaces from library names on disk. Separate the account from its
+/// library as Finder does, keeping codes such as ST1-Project together.
+fn onedrive_name(library: &str) -> String {
+    if library.contains(char::is_whitespace) {
+        return library.into();
+    }
+    let name = library.replacen('-', " - ", 1);
+    let mut shown = String::new();
+    let mut last = ' ';
+    for c in name.chars() {
+        if last.is_lowercase() && (c.is_uppercase() || c.is_ascii_digit()) {
+            shown.push(' ');
+        }
+        shown.push(c);
+        last = c;
+    }
+    shown
+}
+
 /// The roots of the drives on this computer. Looking for them never creates a folder.
 fn drives(home: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
@@ -526,11 +545,10 @@ fn drives(home: &Path) -> Vec<(String, PathBuf)> {
             path
         };
         let shown = match folder.split_once('-') {
-            Some((_, account)) if twice(&name) => {
+            Some(("OneDrive", account)) if twice(&name) && !account.contains('@') => {
                 // OneDrive can prefix every library with the same long organisation name.
                 // Keep the part that tells them apart in a narrow sidebar.
-                let account = if name == "OneDrive"
-                    && let Some((org, library)) = account.split_once('-')
+                let account = if let Some((org, library)) = account.split_once('-')
                     && !library.is_empty()
                     && others
                         .iter()
@@ -541,8 +559,9 @@ fn drives(home: &Path) -> Vec<(String, PathBuf)> {
                 } else {
                     account
                 };
-                format!("{name} ({account})")
+                format!("{name} - {}", onedrive_name(account))
             }
+            Some((_, account)) if twice(&name) => format!("{name} ({account})"),
             _ => name,
         };
         (shown, root.clone())
@@ -1425,16 +1444,37 @@ mod tests {
     fn two_onedrive_libraries_have_distinct_headings_and_keep_their_own_paths() {
         let home = Shared::new("onedrive");
         let storage = home.0.join("Library/CloudStorage");
-        let design = storage.join("OneDrive-TheSameOrganisation-Design");
-        let sales = storage.join("OneDrive-TheSameOrganisation-Sales");
-        std::fs::create_dir_all(&design).unwrap();
-        std::fs::create_dir_all(&sales).unwrap();
+        let first = storage.join("OneDrive-TheSameOrganisation-AnnaSofieØster-Project3");
+        let second = storage.join("OneDrive-TheSameOrganisation-LeoVega-ST1-Project");
+        std::fs::create_dir_all(&first).unwrap();
+        assert_eq!(drives(&home.0), [("OneDrive".into(), first.clone())]);
+        std::fs::create_dir_all(&second).unwrap();
         let found = drives(&home.0);
         assert_eq!(
             found,
             [
-                ("OneDrive (Design)".into(), design),
-                ("OneDrive (Sales)".into(), sales)
+                ("OneDrive - Anna Sofie Øster - Project 3".into(), first),
+                ("OneDrive - Leo Vega - ST1-Project".into(), second)
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_spaces_codes_and_account_addresses_are_left_alone() {
+        assert_eq!(onedrive_name("Design"), "Design");
+        assert_eq!(onedrive_name("IT-M365"), "IT - M365");
+        assert_eq!(onedrive_name("North Hub - Q4"), "North Hub - Q4");
+        let home = Shared::new("accounts");
+        let storage = home.0.join("Library/CloudStorage");
+        let one = storage.join("OneDrive-team-North1@example.com");
+        let two = storage.join("OneDrive-team-South2@example.com");
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        assert_eq!(
+            drives(&home.0),
+            [
+                ("OneDrive (team-North1@example.com)".into(), one),
+                ("OneDrive (team-South2@example.com)".into(), two)
             ]
         );
     }

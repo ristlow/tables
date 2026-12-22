@@ -723,7 +723,7 @@ impl App {
     pub fn locations_menu(&self) -> PopupMenu {
         let many = self.link.visible().count() > 1;
         let groups = self.link.groups(true);
-        let mut menu = PopupMenu::new().items(groups.iter().flatten().map(|&i| {
+        let menu = PopupMenu::new().items(groups.iter().flatten().map(|&i| {
             let p = &self.link.places[i];
             let item = PopupItem::new(format!("location:{i}"), self.link.title(i))
                 .checked(!p.hidden)
@@ -734,18 +734,29 @@ impl App {
                 item
             }
         }));
-        let mut drives = groups
+        let drives: Vec<_> = groups
             .iter()
             .map(|g| g[0])
             .filter(|&i| self.link.places[i].can_choose())
-            .peekable();
-        if drives.peek().is_some() {
-            menu = menu.separator().items(drives.map(|i| {
+            .collect();
+        match drives.as_slice() {
+            [] => menu,
+            &[i] => {
                 let name = &self.link.places[i].name;
-                PopupItem::new(format!("folder:{i}"), format!("Add Folder in {name}…"))
-            }));
+                menu.separator().item(PopupItem::new(
+                    format!("folder:{i}"),
+                    format!("Add Folder in {name}…"),
+                ))
+            }
+            _ => {
+                let choices = drives.iter().map(|&i| {
+                    let name = &self.link.places[i].name;
+                    PopupItem::new(format!("folder:{i}"), format!("{name}…"))
+                });
+                menu.separator()
+                    .submenu("Add Folder", PopupMenu::new().items(choices))
+            }
         }
-        menu
     }
 
     pub fn location_menu(

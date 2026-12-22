@@ -522,6 +522,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
                 .font(font(12.0, if nested { 500.0 } else { 600.0 }))
                 .color(ink)
                 .truncate()
+                .help_when_truncated(if app.link.dragging { "" } else { &title })
                 .grow(1.0)
                 .min_w(0.0),
         );

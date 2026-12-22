@@ -1009,6 +1009,36 @@ fn the_locations_menu_brings_back_a_hidden_drive_or_this_mac() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn add_folder_offers_each_drive_once_even_with_hidden_folders() {
+    use rune::PopupEntry;
+
+    let mut w = Window::open();
+    w.rt.update(|s, tx| {
+        s.add_drive("Example/com~apple~CloudDocs".into(), "iCloud Drive".into());
+        s.add_drive("Example/OneDrive-North".into(), "OneDrive - North".into());
+        s.add_folder(2, "Example/OneDrive-North/Design".into(), false, tx);
+    });
+    let menu = w.rt.state.locations_menu();
+    assert!(matches!(menu.entries().last(), Some(PopupEntry::Item(item))
+        if item.id() == "folder:2" && item.title() == "Add Folder in OneDrive - North…"));
+    w.rt.update(|s, tx| {
+        s.add_drive("Example/OneDrive-South".into(), "OneDrive - South".into());
+        s.toggle_visibility(&[4], tx);
+    });
+    let menu = w.rt.state.locations_menu();
+    let Some(PopupEntry::Submenu { title, menu, .. }) = menu.entries().last() else {
+        panic!("Expected a choice of drives");
+    };
+    assert_eq!(title, "Add Folder");
+    assert!(
+        matches!(menu.entries(), [PopupEntry::Item(a), PopupEntry::Item(b)]
+        if a.id() == "folder:2" && a.title() == "OneDrive - North…"
+        && b.id() == "folder:4" && b.title() == "OneDrive - South…")
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn a_second_folder_adds_one_level_and_each_row_menu_acts_on_its_own_table() {
     let mut w = Window::open();
     w.rt.update(|s, tx| {
