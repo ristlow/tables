@@ -350,11 +350,15 @@ impl Sheet {
         self.grow();
     }
 
-    /// Whether a cell's formula reads down several rows.
+    /// A closing total reads several rows above it. A running total includes its own row.
     fn is_total(&self, p: Pos) -> bool {
-        parse::references(self.input(p))
-            .iter()
-            .any(|(r, _)| r.rect().rows() > 1)
+        self.cell(p).is_some_and(|cell| {
+            cell.is_formula()
+                && parse::references(&cell.input).iter().any(|(r, _)| {
+                    let r = r.rect();
+                    r.rows() > 1 && r.max.row < p.row
+                })
+        })
     }
 
     /// The part of a selection a sort reorders: its filled rows, without the header or a total
@@ -368,7 +372,11 @@ impl Sheet {
         r.max.row = (filled.iter().filter(|p| !self.input(**p).is_empty()))
             .map(|p| p.row)
             .max()?;
-        // In a column of running totals the row above has one too, and those rows do sort.
+        self.without_total(r)
+    }
+
+    /// The sort column may only hold a label like “Sum”. Check every column being moved.
+    fn without_total(&self, mut r: Rect) -> Option<Rect> {
         let closes = |col: u32| {
             r.max.row > r.min.row
                 && self.is_total(Pos::new(col, r.max.row))
@@ -400,7 +408,8 @@ impl Sheet {
             hi += 1;
         }
         let cols = self.used().0;
-        (hi > lo).then(|| Rect::new(Pos::new(0, lo), Pos::new(cols - 1, hi)))
+        self.without_total(Rect::new(Pos::new(0, lo), Pos::new(cols - 1, hi)))
+            .filter(|r| r.contains(at))
     }
 
     /// Reorders the rows of `region` by one column. Empty cells always sort last.

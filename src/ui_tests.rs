@@ -873,6 +873,39 @@ mod agent {
     }
 
     #[test]
+    fn sorting_by_item_keeps_the_sum_of_every_item() {
+        let mut w = Window::open();
+        let made = w
+            .agent(
+                "create_table",
+                json!({
+                    "title": "Fruit", "header": true, "rows": [
+                        ["Item", "Qty", "Price", "Total", "Note"],
+                        ["Æble", 2, "$4", "=B2*C2", "a"],
+                        ["Banan", 5, "$1", "=B3*C3", "b"],
+                        ["Citron", 8, "$2", "=B4*C4", "c"],
+                        ["Druer", 1, "$8.49", "=B5*C5", "d"],
+                        ["Sum", "=SUM(B2:B5)", null, "=SUM(D2:D5)"]
+                    ]
+                }),
+            )
+            .unwrap();
+        let id = &made["id"];
+        w.agent("open_table", json!({"table": id})).unwrap();
+        for (column, descending) in [("D", false), ("A", false), ("A", true)] {
+            let args = json!({"table": id, "column": column, "descending": descending});
+            let result = w.agent("sort_rows", args).unwrap();
+            assert_eq!(w.shown("B6"), "16");
+            assert_eq!(w.shown("D6"), "$37.49");
+            assert_eq!(w.input("A6"), "Sum");
+            assert_eq!(result["sorted"], "A2:E5");
+            if column == "A" {
+                assert_eq!(w.input(if descending { "A2" } else { "A5" }), "Æble");
+            }
+        }
+    }
+
+    #[test]
     fn it_cannot_move_rows_under_a_cell_being_typed() {
         let mut w = Window::blank();
         let id = w.rt.state.doc().id.clone();

@@ -422,6 +422,9 @@ fn sorting_moves_whole_rows_and_leaves_headers_and_totals() {
     s.header = true;
     let region = s.sort_region(pos("B3")).unwrap();
     assert_eq!(region, rect("A2:C4"));
+    assert_eq!(s.sort_region(pos("A2")), Some(region));
+    assert_eq!(s.sort_region(pos("C4")), Some(region));
+    assert_eq!(s.sort_within(rect("A1:C5")), Some(region));
     s.sort(region, 1, false, calc(&s).values());
     let col = |c: &str| {
         (2..=5)
@@ -431,6 +434,20 @@ fn sorting_moves_whole_rows_and_leaves_headers_and_totals() {
     assert_eq!(col("A"), ["Stove", "Lamp", "Tent", "Total"]);
     assert_eq!(col("B"), ["45", "120", "300", "465"]);
     assert_eq!(col("C")[..3], ["90", "240", "600"]);
+}
+
+#[test]
+fn running_totals_and_an_item_named_sum_are_data() {
+    let s = sheet(&[
+        ("A1", "First"),
+        ("B1", "3"),
+        ("C1", "=SUM(B$1:B1)"),
+        ("A2", "Sum"),
+        ("B2", "5"),
+        ("C2", "=SUM(B$1:B2)"),
+    ]);
+    assert_eq!(s.sort_region(pos("A1")), Some(rect("A1:C2")));
+    assert_eq!(s.sort_within(rect("A1:C2")), Some(rect("A1:C2")));
 }
 
 #[test]
