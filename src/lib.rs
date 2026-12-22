@@ -87,7 +87,6 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("File", "Import CSV…", "import", "cmd+o"),
         item!("File", "Export CSV…", "export", "cmd+shift+e"),
         MenuItem::separator().menu("File"),
-        item!("File", "Keep Tables in Folder…", "folder"),
         item!("File", "Connect Claude or ChatGPT…", "agents"),
         item!("Format", "Bold", "bold", "cmd+b"),
         item!("Format", "Italic", "italic", "cmd+i"),
@@ -108,7 +107,7 @@ fn menus() -> Vec<MenuItem<App>> {
         MenuItem::separator().menu("Table"),
         item!("Table", "Sort Ascending", "sort-up"),
         item!("Table", "Sort Descending", "sort-down"),
-        item!("Table", "Fill Down", "fill-down", "cmd+d"),
+        item!("Table", "Fill Down", "fill-down", "cmd+d").keys_first(),
         item!("Table", "Fill Right", "fill-right", "cmd+r"),
         item!("View", "Show or Hide Sidebar", "sidebar", "cmd+\\"),
     ];

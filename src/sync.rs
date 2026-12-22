@@ -1,5 +1,5 @@
-//! Keeps the tables in step with a folder, such as one Dropbox or iCloud Drive carries between
-//! Macs. Each table is one file there.
+//! Keeps each location in step with its own folder, such as one Dropbox or iCloud Drive carries
+//! between Macs. Each table is one file there.
 //!
 //! The app always works from its own copy, so it opens at once and works offline. A thread
 //! compares that copy with the folder and with what the two last agreed on, which tells an edit
@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime};
 
-use rune::{AppHandle, PopupItem, PopupMenu, Tx};
+use rune::{AppHandle, Tx};
+use serde::{Deserialize, Serialize};
 
-use crate::app::{App, now_ms};
-use crate::samples;
+use crate::app::{App, Popover};
 use crate::store::{self, Saved};
 
 const EXT: &str = "table";
+const FOLDER: &str = "Tables";
 /// How often the folder is checked for changes from elsewhere.
 const TICK: Duration = Duration::from_secs(2);
 /// How long a changed folder must hold still before it's read, so half-copied files aren't.
@@ -28,35 +29,158 @@ const FLUSH: Duration = Duration::from_secs(2);
 /// What each table held, as a hash, when this Mac and the folder last agreed.
 pub type Synced = BTreeMap<String, u64>;
 
-/// The app's side of the connection.
-#[derive(Default)]
-pub struct Link {
+/// The first location is always this Mac. The others have stable positions, even when offline.
+pub const LOCAL: usize = 0;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Location {
+    pub name: String,
     pub dir: Option<PathBuf>,
-    /// Why the folder can't be used right now.
+    /// Folders on the same drive share a heading. Each keeps its own sync history.
+    pub root: Option<PathBuf>,
+    #[serde(default)]
+    pub folded: bool,
+    pub closed: bool,
+    /// Hiding a location leaves its files and any ongoing sync alone.
+    #[serde(default)]
+    pub hidden: bool,
+    /// A newly discovered drive waits for the person to open it.
+    pub watching: bool,
+    /// This Mac's id to the name on disk, without the extension. Two folders may both have
+    /// a budget.table. Deleted tables keep their place here until they expire.
+    pub files: BTreeMap<String, String>,
+    pub synced: Synced,
+    /// A move between drives leaves the original alone until the other drive has a copy.
+    leaving: BTreeMap<String, String>,
+    #[serde(skip)]
     pub trouble: Option<String>,
-    synced: Synced,
+    #[serde(skip)]
+    pub empty: bool,
+}
+
+impl Location {
+    fn local() -> Self {
+        Self {
+            name: "On This Mac".into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn warning(&self) -> bool {
+        self.empty || self.trouble.is_some()
+    }
+
+    pub fn can_choose(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|p| !p.ends_with("com~apple~CloudDocs"))
+    }
+
+    pub fn folder(&self) -> String {
+        let Some(dir) = &self.dir else {
+            return self.name.clone();
+        };
+        let path = self
+            .root
+            .as_ref()
+            .and_then(|root| dir.strip_prefix(root).ok());
+        path.unwrap_or(dir).to_string_lossy().into_owned()
+    }
+
+    fn id(&self, file: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(_, f)| *f == file)
+            .map(|(id, _)| id.as_str())
+    }
+
+    fn free_name(&self, id: &str) -> String {
+        let mut name = id.to_string();
+        let mut n = 1;
+        while self.id(&name).is_some()
+            || self.synced.contains_key(&name)
+            || self.leaving.values().any(|f| *f == name)
+        {
+            n += 1;
+            name = format!("{id}-{n}");
+        }
+        name
+    }
+}
+
+pub struct Link {
+    pub places: Vec<Location>,
+    pub over: Option<String>,
     worker: Option<Sender<Msg>>,
 }
 
+impl Link {
+    pub fn visible(&self) -> impl Iterator<Item = (usize, &Location)> {
+        self.places.iter().enumerate().filter(|(_, p)| !p.hidden)
+    }
+
+    /// Keep drives in discovery order and their folders in the order they were added.
+    pub fn groups(&self, include_hidden: bool) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, p) in self.places.iter().enumerate() {
+            if p.hidden && !include_hidden {
+                continue;
+            }
+            if p.root.is_some()
+                && let Some(group) = groups.iter_mut().find(|g| self.places[g[0]].root == p.root)
+            {
+                group.push(i);
+            } else {
+                groups.push(vec![i]);
+            }
+        }
+        groups
+    }
+
+    /// A menu or Recently Deleted needs both names when a drive has several folders.
+    pub fn title(&self, i: usize) -> String {
+        let p = &self.places[i];
+        if p.root.is_some() && self.places.iter().filter(|q| q.root == p.root).count() > 1 {
+            format!("{} › {}", p.name, p.folder())
+        } else {
+            p.name.clone()
+        }
+    }
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            places: vec![Location::local()],
+            over: None,
+            worker: None,
+        }
+    }
+}
+
 enum Msg {
-    /// The tables as saved, after any change to them. `None` when there is no folder.
-    Saved(Option<Snapshot>),
-    /// Keep tables in this folder, or a new one inside it.
-    Choose(PathBuf),
-    /// Write what can be written now.
+    Saved(Vec<Snapshot>),
+    /// The open table was busy. Wait for a save or the next check before trying it again.
+    Wait(Vec<Snapshot>),
+    Choose(usize, PathBuf, PathBuf),
     Flush(Sender<()>),
 }
 
 #[derive(Clone)]
 pub struct Snapshot {
-    pub dir: PathBuf,
+    dir: PathBuf,
+    automatic: bool,
     synced: Synced,
+    held: BTreeSet<String>,
+    empty: bool,
+    trouble: Option<String>,
     tables: BTreeMap<String, String>,
 }
 
 /// What a round of comparing asks of the app.
 pub struct Work {
     dir: PathBuf,
+    empty: bool,
     synced: Synced,
     changes: Vec<Change>,
     trouble: Option<String>,
@@ -86,24 +210,19 @@ pub struct Syncer {
     files: BTreeMap<String, (Stamp, Option<Saved>)>,
     synced: Synced,
     trouble: Option<String>,
+    empty: bool,
     /// There is more to do without waiting for a change.
     pub again: bool,
 }
 
 impl Syncer {
-    pub fn new(synced: Synced) -> Self {
-        Self {
-            synced,
-            again: true,
-            ..Self::default()
-        }
-    }
-
     /// Compares the folder with the app's tables, and writes what changed here. Returns what the
     /// app has to do, if anything. `now` skips waiting for a changed folder to hold still.
     pub fn round(&mut self, snap: &Snapshot, now: bool) -> Option<Work> {
         self.again = false;
-        let before = (self.synced.clone(), self.trouble.clone());
+        self.synced.clone_from(&snap.synced);
+        self.empty = snap.empty;
+        self.trouble.clone_from(&snap.trouble);
         let changes = match self.compare(snap, now) {
             Ok(changes) => changes,
             Err(e) => {
@@ -111,9 +230,13 @@ impl Syncer {
                 Vec::new()
             }
         };
-        let changed = !changes.is_empty() || before != (self.synced.clone(), self.trouble.clone());
+        let changed = !changes.is_empty()
+            || self.synced != snap.synced
+            || self.trouble != snap.trouble
+            || self.empty != snap.empty;
         changed.then(|| Work {
             dir: snap.dir.clone(),
+            empty: self.empty,
             synced: self.synced.clone(),
             changes,
             trouble: self.trouble.clone(),
@@ -121,7 +244,21 @@ impl Syncer {
     }
 
     fn compare(&mut self, snap: &Snapshot, now: bool) -> io::Result<Vec<Change>> {
-        let found = scan(&snap.dir)?;
+        let found = match scan(&snap.dir) {
+            // Browsing an unused drive never makes a folder. A missing drive must not be
+            // recreated in its parent's place either.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && snap.automatic
+                    && snap.dir.parent().is_some_and(Path::is_dir) =>
+            {
+                if self.synced.is_empty() && !snap.tables.is_empty() {
+                    std::fs::create_dir(&snap.dir)?;
+                }
+                BTreeMap::new()
+            }
+            result => result?,
+        };
         if found != self.seen {
             self.seen = found;
             if !now {
@@ -129,19 +266,17 @@ impl Syncer {
                 return Ok(Vec::new());
             }
         }
-        if self.adopt_strays(&snap.dir)? {
-            self.again = true;
-            return Ok(Vec::new());
-        }
         self.read(&snap.dir);
         self.trouble = None;
         if self.files.values().any(|(_, f)| f.is_none()) {
             self.trouble = Some("Some tables can’t be read yet".into());
         }
-        if self.files.is_empty() {
-            // The app never leaves a folder empty, so this one was reset or swapped. Fill it
-            // again instead of taking every table to be deleted.
-            self.synced.clear();
+        // An empty drive could be catching up, or someone could have emptied it in Finder.
+        // Leave both sides alone until it fills back up or the person chooses what to keep.
+        self.empty =
+            self.files.is_empty() && self.synced.keys().any(|id| snap.tables.contains_key(id));
+        if self.empty {
+            return Ok(Vec::new());
         }
 
         let mut changes = Vec::new();
@@ -151,6 +286,9 @@ impl Syncer {
             .chain(self.synced.keys())
             .collect();
         for id in ids.into_iter().cloned().collect::<Vec<_>>() {
+            if snap.held.contains(&id) {
+                continue;
+            }
             let there = match self.files.get(&id) {
                 Some((_, None)) => continue,
                 Some((_, Some(saved))) => Some(saved.clone()),
@@ -193,7 +331,7 @@ impl Syncer {
                 }),
             }
         }
-        // After the writes, so the folder is never empty in between.
+        // Write replacements before removing their predecessors.
         for id in gone {
             if self.unchanged(&snap.dir, &id) {
                 std::fs::remove_file(file(&snap.dir, &id))?;
@@ -205,23 +343,13 @@ impl Syncer {
         Ok(changes)
     }
 
-    /// The app made these changes, so both sides now agree on them.
-    pub fn accepted(&mut self, work: &[(String, Option<u64>)]) {
-        for (id, hash) in work {
-            match hash {
-                Some(h) => self.synced.insert(id.clone(), *h),
-                None => self.synced.remove(id),
-            };
-        }
-    }
-
     /// Reads the files whose stamps moved.
     fn read(&mut self, dir: &Path) {
         let mut files = BTreeMap::new();
         for (name, stamp) in &self.seen {
             // A file iCloud has yet to download, as macOS 13 shows it.
             if let Some(id) = name.strip_prefix('.') {
-                let id = id.split('.').next().unwrap_or_default();
+                let id = id.strip_suffix(".table.icloud").unwrap_or(id);
                 files.insert(id.to_string(), (*stamp, None));
                 continue;
             }
@@ -231,38 +359,20 @@ impl Syncer {
                 .filter(|(s, f)| s == stamp && f.is_some())
                 .unwrap_or_else(|| {
                     let text = std::fs::read_to_string(dir.join(name)).ok();
-                    (*stamp, text.as_deref().and_then(Saved::parse))
+                    // A provider's conflicted copy can keep its own filename. Simply opening
+                    // a folder mustn't rename or remove any of its contents.
+                    let mut saved = text.as_deref().and_then(Saved::parse);
+                    if let Some(table) = &mut saved
+                        && id.contains("conflicted copy")
+                        && !table.title.ends_with(" (copy)")
+                    {
+                        table.title = copy_title(&table.title);
+                    }
+                    (*stamp, saved)
                 });
             files.insert(id.to_string(), entry);
         }
         self.files = files;
-    }
-
-    /// Gives files that aren't named for an id, such as `budget (conflicted copy).table`, a table
-    /// of their own. Every Mac picks the same name, so they don't each make one.
-    fn adopt_strays(&mut self, dir: &Path) -> io::Result<bool> {
-        let mut any = false;
-        for name in self.seen.keys().filter(|n| !n.starts_with('.')) {
-            let was = stem(name);
-            let id = tidy_id(was);
-            if id == was || id.is_empty() {
-                continue;
-            }
-            let from = dir.join(name);
-            let Some(mut saved) =
-                (std::fs::read_to_string(&from).ok()).and_then(|t| Saved::parse(&t))
-            else {
-                continue;
-            };
-            let to = file(dir, &id);
-            if !to.exists() {
-                saved.title = copy_title(&saved.title);
-                write_whole(&to, saved.json().as_bytes())?;
-            }
-            std::fs::remove_file(&from)?;
-            any = true;
-        }
-        Ok(any)
     }
 
     /// Whether a file is still as it was when compared.
@@ -370,22 +480,6 @@ fn explain(e: &io::Error) -> &'static str {
     }
 }
 
-/// The folder tables go in when a person picks `dir`: a new one inside it, unless it's already
-/// one for tables.
-fn settle_on(dir: &Path) -> io::Result<PathBuf> {
-    // Google Drive's own files sit one level down.
-    let mine = dir.join("My Drive");
-    let dir = if in_cloud_storage(dir) && mine.is_dir() {
-        mine
-    } else {
-        dir.to_path_buf()
-    };
-    let already = dir.file_name().is_some_and(|n| n == "Tables") || !scan(&dir)?.is_empty();
-    let dir = if already { dir } else { dir.join("Tables") };
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
 fn in_cloud_storage(dir: &Path) -> bool {
     dir.parent()
         .is_some_and(|p| p.ends_with("Library/CloudStorage"))
@@ -399,11 +493,8 @@ fn service(folder: &str) -> String {
     }
 }
 
-/// The synced drives on this computer.
-fn drives() -> Vec<(String, PathBuf)> {
-    let Some(home) = std::env::home_dir() else {
-        return Vec::new();
-    };
+/// The roots of the drives on this computer. Looking for them never creates a folder.
+fn drives(home: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
     if icloud.is_dir() {
@@ -414,7 +505,7 @@ fn drives() -> Vec<(String, PathBuf)> {
         .flatten()
         .flatten()
         .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-        .filter(|(name, _)| !name.starts_with('.'))
+        .filter(|(name, path)| !name.starts_with('.') && path.is_dir())
         .collect();
     others.sort();
     let dropbox = home.join("Dropbox");
@@ -424,37 +515,96 @@ fn drives() -> Vec<(String, PathBuf)> {
     let twice = |name: &str| others.iter().filter(|(n, _)| service(n) == name).count() > 1;
     found.extend(others.iter().map(|(folder, path)| {
         let name = service(folder);
+        // Google Drive's own files sit one level down.
+        let mine = path.join("My Drive");
+        let root = if name == "Google Drive" && in_cloud_storage(path) && mine.is_dir() {
+            &mine
+        } else {
+            path
+        };
         let shown = match folder.split_once('-') {
-            Some((_, account)) if twice(&name) => format!("{name} ({account})"),
+            Some((_, account)) if twice(&name) => {
+                // OneDrive can prefix every library with the same long organisation name.
+                // Keep the part that tells them apart in a narrow sidebar.
+                let account = if name == "OneDrive"
+                    && let Some((org, library)) = account.split_once('-')
+                    && !library.is_empty()
+                    && others
+                        .iter()
+                        .filter(|(n, _)| service(n) == name)
+                        .all(|(n, _)| n.starts_with(&format!("OneDrive-{org}-")))
+                {
+                    library
+                } else {
+                    account
+                };
+                format!("{name} ({account})")
+            }
             _ => name,
         };
-        (shown, path.clone())
+        (shown, root.clone())
     }));
     found
 }
 
-/// What to call the place a folder is in.
+/// A folder chosen for a drive must actually be on it. Picking the drive itself returns to
+/// its default folder. An unused default can give way to the first folder a person picks.
+fn chosen(root: &Path, picked: &Path) -> io::Result<(PathBuf, bool)> {
+    let path = picked.canonicalize()?;
+    let base = root.canonicalize()?;
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let default = root.join(FOLDER);
+    if relative.as_os_str().is_empty() {
+        return Ok((default, false));
+    }
+    let dir = root.join(relative);
+    std::fs::read_dir(&dir)?;
+    let unused = match scan(&default) {
+        Ok(files) => files.is_empty(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    Ok((dir, unused))
+}
+
+/// Only the standard folder at the root of a drive represents the drive itself.
+fn drive(dir: &Path) -> Option<&str> {
+    if !dir.ends_with(FOLDER) {
+        return None;
+    }
+    let root = dir.parent()?;
+    if root.ends_with("com~apple~CloudDocs") {
+        return Some("iCloud Drive");
+    }
+    let root = if root.ends_with("My Drive") {
+        root.parent()?
+    } else {
+        root
+    };
+    if in_cloud_storage(root) || root.ends_with("Dropbox") {
+        return root.file_name()?.to_str();
+    }
+    None
+}
+
+/// An older version could link any folder, including one inside a drive.
 fn place(dir: &Path) -> String {
-    let parts: Vec<String> = dir
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    if parts.iter().any(|p| p == "com~apple~CloudDocs") {
-        return "iCloud Drive".into();
+    if let Some(name) = drive(dir) {
+        return service(name);
     }
-    if let Some(i) = parts.iter().position(|p| p == "CloudStorage")
-        && let Some(folder) = parts.get(i + 1)
-    {
-        return service(folder);
-    }
-    if parts.iter().any(|p| p == "Dropbox") {
-        return "Dropbox".into();
-    }
-    match &parts[..] {
-        [.., parent, last] if last == "Tables" && parent != "/" => parent.clone(),
-        [.., last] => last.clone(),
-        [] => String::new(),
-    }
+    let folder = if dir.ends_with(FOLDER) {
+        dir.parent()
+            .filter(|p| p.file_name().is_some())
+            .unwrap_or(dir)
+    } else {
+        dir
+    };
+    folder
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Starts the thread that does the reading and writing.
@@ -465,19 +615,31 @@ pub fn start(app: AppHandle<App>) {
         app.link.worker = Some(send);
         app.tables_saved();
     });
-    std::thread::spawn(move || work(&handle, &inbox));
+    std::thread::spawn(move || {
+        if let Some(home) = std::env::home_dir() {
+            let found = drives(&home);
+            handle.update(move |app, _| {
+                for (name, root) in found {
+                    app.add_drive(root, name);
+                }
+                app.tables_saved();
+            });
+        }
+        work(&handle, &inbox);
+    });
 }
 
 fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
-    let mut snap: Option<Snapshot> = None;
-    let mut syncer = Syncer::default();
+    let mut snapshots = Vec::new();
+    let mut syncers = BTreeMap::<PathBuf, Syncer>::new();
     loop {
-        // Without a folder there is nothing to watch, and the thread sleeps.
-        let first = if snap.is_none() {
+        let first = if snapshots.is_empty() {
             inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
-            inbox.recv_timeout(if syncer.again { SETTLE } else { TICK })
+            let again = syncers.values().any(|s| s.again);
+            inbox.recv_timeout(if again { SETTLE } else { TICK })
         };
+        let mut wait = false;
         let mut flushed = Vec::new();
         let mut next = match first {
             Ok(msg) => Some(msg),
@@ -487,66 +649,290 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
         while let Some(msg) = next {
             match msg {
                 Msg::Saved(new) => {
-                    let dir = |s: &Option<Snapshot>| s.as_ref().map(|s| s.dir.clone());
-                    if dir(&new) != dir(&snap) {
-                        let synced = new.as_ref().map(|s| s.synced.clone());
-                        syncer = Syncer::new(synced.unwrap_or_default());
-                    }
-                    snap = new;
+                    snapshots = new;
+                    wait = false;
                 }
-                Msg::Choose(picked) => {
-                    let dir = settle_on(&picked);
-                    app.update(move |app, _| match dir {
-                        Ok(dir) => app.keep_in(Some(dir)),
-                        Err(e) => app.link.trouble = Some(explain(&e).into()),
+                Msg::Wait(new) => {
+                    snapshots = new;
+                    wait = true;
+                }
+                Msg::Choose(i, root, picked) => {
+                    let result = chosen(&root, &picked);
+                    app.update(move |app, tx| match result {
+                        Ok((dir, unused)) => app.add_folder(i, dir, unused, tx),
+                        Err(e) => {
+                            let name = &app.link.places[i].name;
+                            let why = if e.kind() == io::ErrorKind::InvalidInput {
+                                format!("Choose a folder in {name}")
+                            } else {
+                                explain(&e).into()
+                            };
+                            rune::MessageDialog::new(why).show();
+                        }
                     });
                 }
                 Msg::Flush(done) => flushed.push(done),
             }
             next = inbox.try_recv().ok();
         }
-        let Some(current) = &snap else { continue };
-        let work = syncer.round(current, !flushed.is_empty());
+        if wait && flushed.is_empty() {
+            continue;
+        }
+        let mut changes = Vec::new();
+        for snap in &snapshots {
+            let syncer = syncers.entry(snap.dir.clone()).or_default();
+            if let Some(work) = syncer.round(snap, !flushed.is_empty()) {
+                changes.push(work);
+            }
+        }
         if !flushed.is_empty() {
             // The app is quitting and waiting. What it has yet to take, it takes next time.
             for done in flushed {
                 done.send(()).ok();
             }
-            continue;
-        }
-        if let Some(work) = work {
-            let (send, reply) = channel();
-            app.update(move |app, tx| drop(send.send(app.absorb(work, tx))));
-            match reply.recv_timeout(Duration::from_secs(10)) {
-                Ok((done, all)) => {
-                    syncer.accepted(&done);
-                    syncer.again |= !all;
-                }
-                Err(_) => syncer.again = true,
-            }
+        } else if !changes.is_empty() {
+            // The app sends its new snapshots once it has applied the whole batch.
+            snapshots.clear();
+            app.update(move |app, tx| app.absorb(changes, tx));
         }
     }
 }
 
 impl App {
-    /// Tells the worker about the tables as just saved.
-    pub fn tables_saved(&self) {
-        if let Some(worker) = &self.link.worker {
-            worker.send(Msg::Saved(self.snapshot())).ok();
+    /// Where a table belongs, including while it waits in Recently Deleted.
+    pub fn location(&self, id: &str) -> usize {
+        self.link
+            .places
+            .iter()
+            .position(|p| p.files.contains_key(id))
+            .unwrap_or(LOCAL)
+    }
+
+    pub fn add_location(&mut self, dir: PathBuf, name: String, watch: bool) -> usize {
+        if let Some(i) = self
+            .link
+            .places
+            .iter()
+            .position(|p| p.dir.as_ref() == Some(&dir))
+        {
+            // A second account on the same service can change the name to show.
+            self.link.places[i].name = name;
+            return i;
+        }
+        self.link.places.push(Location {
+            name,
+            dir: Some(dir),
+            watching: watch,
+            closed: !watch,
+            ..Location::default()
+        });
+        self.link.places.len() - 1
+    }
+
+    pub fn add_drive(&mut self, root: PathBuf, name: String) {
+        let mut known = false;
+        for p in &mut self.link.places {
+            if p.root.as_ref() == Some(&root) {
+                p.name.clone_from(&name);
+                known = true;
+            }
+        }
+        if !known {
+            let i = self.add_location(root.join(FOLDER), name, false);
+            self.link.places[i].root = Some(root);
         }
     }
 
-    pub fn snapshot(&self) -> Option<Snapshot> {
-        Some(Snapshot {
-            dir: self.link.dir.clone()?,
-            synced: self.link.synced.clone(),
-            tables: store::raw(&self.prefs),
-        })
+    pub fn choose_folder(&self, i: usize, tx: &mut Tx) {
+        let p = &self.link.places[i];
+        let Some(root) = p.root.clone().filter(|_| p.can_choose()) else {
+            return;
+        };
+        let options = rune::FileDialogOptions {
+            title: format!("Choose a folder in {}", p.name),
+            directory: Some(root.clone()),
+            confirm_label: Some("Choose Folder".into()),
+            ..Default::default()
+        };
+        tx.open_folder(options, move |s: &mut Self, picked, _| {
+            if let Ok(Some(dir)) = picked
+                && let Some(worker) = &s.link.worker
+            {
+                worker.send(Msg::Choose(i, root, dir)).ok();
+            }
+        });
     }
 
-    /// Waits, briefly, for edits to reach the folder before quitting.
+    pub fn add_folder(&mut self, i: usize, dir: PathBuf, unused: bool, tx: &mut Tx) {
+        let p = &self.link.places[i];
+        let Some(root) = p.root.clone().filter(|_| p.can_choose()) else {
+            return;
+        };
+        let name = p.name.clone();
+        let existing = self
+            .link
+            .places
+            .iter()
+            .position(|p| p.dir.as_ref() == Some(&dir));
+        let j = if let Some(j) = existing {
+            j
+        } else if unused
+            && p.dir.as_ref() == Some(&root.join(FOLDER))
+            && p.files.is_empty()
+            && p.synced.is_empty()
+            && p.leaving.is_empty()
+            && !p.warning()
+            && self.link.places.iter().filter(|q| q.root == p.root).count() == 1
+        {
+            self.link.places[i].dir = Some(dir);
+            i
+        } else {
+            self.add_location(dir, name.clone(), true)
+        };
+        let folder = &mut self.link.places[j];
+        folder.name = name;
+        folder.root = Some(root);
+        folder.watching = true;
+        self.showing_deleted = false;
+        self.search.clear();
+        self.reveal_location(j);
+        self.show_visible(tx);
+        self.tables_saved();
+        tx.scroll_into_view(format!("place-{j}"));
+        tx.instant();
+    }
+
+    pub fn load_link(&mut self) {
+        if let Some(places) = store::locations(&self.prefs) {
+            self.link.places = places;
+        } else if let (Some(dir), synced) = store::load_link(&self.prefs) {
+            // The old app kept one folder. Only tables known to have reached it belong there.
+            let name = place(&dir);
+            let i = self.add_location(dir, name, true);
+            let p = &mut self.link.places[i];
+            p.files = synced.keys().map(|id| (id.clone(), id.clone())).collect();
+            p.synced = synced;
+            self.save_places();
+        }
+        let known: BTreeSet<_> = self
+            .docs
+            .iter()
+            .map(|d| &d.id)
+            .chain(self.deleted.iter().map(|d| &d.doc.id))
+            .collect();
+        for place in &mut self.link.places {
+            place.files.retain(|id, _| known.contains(id));
+        }
+    }
+
+    pub fn toggle_place(&mut self, i: usize) {
+        self.swipe.close();
+        let p = &mut self.link.places[i];
+        p.closed = !p.closed;
+        if !p.closed && i != LOCAL && !p.watching {
+            p.watching = true;
+            self.tables_saved();
+        }
+        self.save_places();
+    }
+
+    pub fn fold_drive(&mut self, i: usize) {
+        self.swipe.close();
+        let folded = !self.link.places[i].folded;
+        self.set_folded(i, folded);
+        self.save_places();
+    }
+
+    fn set_folded(&mut self, i: usize, folded: bool) {
+        if let Some(root) = self.link.places[i].root.clone() {
+            for p in &mut self.link.places {
+                if p.root.as_ref() == Some(&root) {
+                    p.folded = folded;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_visibility(&mut self, places: &[usize], tx: &mut Tx) {
+        let i = places[0];
+        let show = self.link.places[i].hidden;
+        if !show && self.link.visible().all(|(j, _)| places.contains(&j)) {
+            return;
+        }
+        self.swipe.close();
+        self.settle(tx);
+        self.popover = None;
+        for &j in places {
+            self.link.places[j].hidden = !show;
+        }
+        if show {
+            self.set_folded(i, false);
+        }
+        self.save_places();
+        if show {
+            self.showing_deleted = false;
+            self.search.clear();
+            tx.scroll_into_view(format!("place-{i}"));
+        }
+        self.show_visible(tx);
+        tx.instant();
+    }
+
+    fn reveal_location(&mut self, i: usize) {
+        self.set_folded(i, false);
+        self.link.places[i].hidden = false;
+        self.link.places[i].closed = false;
+        self.save_places();
+    }
+
+    pub fn reveal_doc(&mut self, id: &str, tx: &mut Tx) {
+        self.reveal_location(self.location(id));
+        if !self.showing_deleted {
+            self.search.clear();
+            tx.scroll_into_view(format!("table-{id}"));
+        }
+    }
+
+    pub fn save_places(&mut self) {
+        store::save_locations(&mut self.prefs, &self.link.places);
+    }
+
+    pub fn tables_saved(&self) {
+        if let Some(worker) = &self.link.worker {
+            worker.send(Msg::Saved(self.snapshots())).ok();
+        }
+    }
+
+    fn snapshots(&self) -> Vec<Snapshot> {
+        let mut saved = store::raw(&self.prefs);
+        self.link
+            .places
+            .iter()
+            .filter(|p| p.watching)
+            .filter_map(|p| {
+                let tables = p
+                    .files
+                    .iter()
+                    .filter_map(|(id, name)| Some((name.clone(), saved.remove(id)?)))
+                    .collect();
+                let dir = p.dir.as_ref()?;
+                Some(Snapshot {
+                    automatic: dir.ends_with(FOLDER) && dir.parent() == p.root.as_deref(),
+                    dir: dir.clone(),
+                    synced: p.synced.clone(),
+                    tables,
+                    held: p.leaving.values().cloned().collect(),
+                    trouble: p.trouble.clone(),
+                    empty: p.empty,
+                })
+            })
+            .collect()
+    }
+
+    /// Waits, briefly, for edits to reach the folders before quitting.
     pub fn flush(&self) {
-        if let (Some(worker), Some(_)) = (&self.link.worker, &self.link.dir) {
+        if let Some(worker) = &self.link.worker {
+            self.tables_saved();
             let (done, wait) = channel();
             if worker.send(Msg::Flush(done)).is_ok() {
                 wait.recv_timeout(FLUSH).ok();
@@ -554,159 +940,187 @@ impl App {
         }
     }
 
-    /// Keeps tables in step with `dir`, or only on this computer. Files in a folder it leaves
-    /// stay there for other computers that use it.
-    pub fn keep_in(&mut self, dir: Option<PathBuf>) {
-        self.link.trouble = None;
-        if dir == self.link.dir {
+    /// Assigns a table to one place. Another drive can already have a file with its name.
+    pub fn put_in(&mut self, id: &str, to: usize) {
+        let from = self.location(id);
+        if from == to {
             return;
         }
-        // Samples nobody has touched give way to whatever the folder has.
-        self.link.synced = samples::all(now_ms())
-            .iter()
-            .filter(|sample| {
-                (self.docs.iter())
-                    .any(|d| d.id == sample.id && hash(&Saved::of(d)) == hash(&Saved::of(sample)))
-            })
-            .map(|d| (d.id.clone(), hash(&Saved::of(d))))
-            .collect();
-        self.link.dir = dir;
-        store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
-        self.tables_saved();
+        if let Some(name) = self.link.places[from].files.remove(id)
+            && to != LOCAL
+        {
+            self.link.places[from].leaving.insert(id.into(), name);
+        }
+        if to == LOCAL {
+            self.release(id);
+        } else {
+            let p = &mut self.link.places[to];
+            let name = p.leaving.remove(id).unwrap_or_else(|| p.free_name(id));
+            p.files.insert(id.into(), name);
+            p.watching = true;
+        }
     }
 
-    pub fn load_link(&mut self) {
-        (self.link.dir, self.link.synced) = store::load_link(&self.prefs);
+    pub fn release(&mut self, id: &str) {
+        for p in &mut self.link.places {
+            p.leaving.remove(id);
+        }
     }
 
-    /// Takes in what changed in the folder. Returns what it made of each table, and whether that
-    /// was everything.
-    pub fn absorb(&mut self, work: Work, tx: &mut Tx) -> (Vec<(String, Option<u64>)>, bool) {
-        if self.link.dir.as_ref() != Some(&work.dir) {
-            return (Vec::new(), true);
+    /// The folder has unexpectedly emptied. Either keep our copies for 30 days or send them back.
+    pub fn resolve_empty(&mut self, i: usize, restore: bool, tx: &mut Tx) {
+        if !self.link.places[i].empty {
+            return;
         }
-        let mut done = Vec::new();
-        let total = work.changes.len();
-        let saved = store::raw(&self.prefs);
-        for change in work.changes {
-            let id = &change.id;
-            let busy = self.doc().id == *id && (self.editing.is_some() || self.is_renaming());
-            let stale = self.is_unsaved(id) || saved.get(id) != change.had.as_ref();
-            if stale || (busy && matches!(change.to, To::Remove)) {
-                continue;
-            }
-            let hash = match change.to {
-                To::Remove => {
-                    if let Some(i) = self.docs.iter().position(|d| d.id == *id) {
-                        self.remove_doc(i, tx);
-                    }
-                    None
-                }
-                To::Take(there) => {
-                    let hash = hash(&there);
-                    self.take(id, there);
-                    Some(hash)
-                }
-                To::KeepBoth(there) => {
-                    if let Some(d) = self.docs.iter().find(|d| d.id == *id) {
-                        let (title, sheet) = (copy_title(&d.title), d.sheet.clone());
-                        self.add_doc(&title, sheet);
-                        store::save(&mut self.prefs, &self.docs[0]);
-                    }
-                    let hash = hash(&there);
-                    self.take(id, there);
-                    Some(hash)
-                }
-            };
-            done.push((change.id, hash));
-        }
-        if !done.is_empty() {
-            let open = self.doc().id.clone();
-            (self.docs).sort_by_key(|d| std::cmp::Reverse(d.modified));
-            self.open = self.docs.iter().position(|d| d.id == open).unwrap_or(0);
-            store::save_ids(&mut self.prefs, &self.docs);
-            tx.instant();
-        }
-        self.link.synced = work.synced;
-        for (id, hash) in &done {
-            match hash {
-                Some(h) => self.link.synced.insert(id.clone(), *h),
-                None => self.link.synced.remove(id),
-            };
-        }
-        self.link.trouble = work.trouble;
-        store::save_link(&mut self.prefs, self.link.dir.as_deref(), &self.link.synced);
-        self.tables_saved();
-        let all = done.len() == total;
-        (done, all)
-    }
-
-    pub fn place(&self) -> String {
-        (self.link.dir.as_deref()).map_or_else(|| "On This Mac".into(), place)
-    }
-
-    pub fn place_menu(&self) -> PopupMenu {
-        let here = self.link.dir.as_deref();
-        let within = |root: &Path| here.is_some_and(|dir| dir.starts_with(root));
-        let drives = drives();
-        let mut menu = PopupMenu::new()
-            .item(PopupItem::new("local", "On This Mac Only").checked(here.is_none()))
-            .separator();
-        for (name, root) in &drives {
-            let id = format!("drive:{}", root.display());
-            menu = menu.item(PopupItem::new(id, name).checked(within(root)));
-        }
-        if let Some(dir) = here.filter(|_| !drives.iter().any(|(_, root)| within(root))) {
-            menu = menu.item(PopupItem::new("same", place(dir)).checked(true));
-        }
-        menu = menu.item(PopupItem::new("folder", "Choose Folder…"));
-        if here.is_some() {
-            menu = menu
-                .separator()
-                .item(PopupItem::new("show-folder", "Show Folder"));
-        }
-        menu
-    }
-
-    pub fn pick_place(&mut self, id: &str, tx: &mut Tx) {
         self.settle(tx);
-        match id {
-            "local" => self.keep_in(None),
-            "folder" => {
-                let options = rune::FileDialogOptions {
-                    title: "Keep tables in a folder".into(),
-                    confirm_label: Some("Keep Tables Here".into()),
-                    ..Default::default()
-                };
-                tx.open_folder(options, |s: &mut Self, picked, _| {
-                    if let Ok(Some(dir)) = picked {
-                        s.choose(dir);
-                    }
-                });
-            }
-            "show-folder" => {
-                if let Some(dir) = &self.link.dir {
-                    let opener = if cfg!(target_os = "macos") {
-                        "open"
-                    } else {
-                        "xdg-open"
-                    };
-                    std::process::Command::new(opener).arg(dir).spawn().ok();
-                }
-            }
-            _ => {
-                if let Some(root) = id.strip_prefix("drive:").map(PathBuf::from)
-                    && !(self.link.dir.as_ref()).is_some_and(|dir| dir.starts_with(&root))
-                {
-                    self.choose(root);
+        let p = &mut self.link.places[i];
+        p.empty = false;
+        // A table created while paused was never one of the files that disappeared.
+        let previous = std::mem::take(&mut p.synced);
+        if !restore {
+            let gone: Vec<_> = p
+                .files
+                .iter()
+                .filter(|(_, file)| previous.contains_key(*file))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in gone {
+                if let Some(k) = self.docs.iter().position(|d| d.id == id) {
+                    self.remove_doc(k, tx);
                 }
             }
         }
+        self.save_places();
+        self.tables_saved();
+        tx.instant();
     }
 
-    fn choose(&self, dir: PathBuf) {
-        if let Some(worker) = &self.link.worker {
-            worker.send(Msg::Choose(dir)).ok();
+    /// Takes in a batch from the worker. A local edit or move made in the meantime wins
+    /// another comparison, and a table with a half-typed cell never closes under the person.
+    fn absorb(&mut self, batch: Vec<Work>, tx: &mut Tx) {
+        let saved = store::raw(&self.prefs);
+        let mut changed = false;
+        let mut deferred = false;
+        for work in batch {
+            let Some(i) = (self.link.places.iter()).position(|p| p.dir.as_ref() == Some(&work.dir))
+            else {
+                continue;
+            };
+            let mut synced = work.synced;
+            for change in work.changes {
+                if self.apply_change(i, change, &saved, &mut synced, tx) {
+                    changed = true;
+                } else {
+                    deferred = true;
+                }
+            }
+            let p = &mut self.link.places[i];
+            p.synced = synced;
+            p.empty = work.empty;
+            p.trouble = work.trouble;
+            if !p.empty && p.trouble.is_none() && self.popover == Some(Popover::Sync(i)) {
+                self.popover = None;
+            }
+        }
+        if changed {
+            if !self.docs.is_empty() {
+                let open = self.doc().id.clone();
+                (self.docs).sort_by_key(|d| std::cmp::Reverse(d.modified));
+                self.open = self.docs.iter().position(|d| d.id == open).unwrap_or(0);
+                self.show_visible(tx);
+            }
+            store::save_ids(&mut self.prefs, &self.docs);
+        }
+        self.finish_moves(&saved);
+        self.save_places();
+        if deferred && let Some(worker) = &self.link.worker {
+            worker.send(Msg::Wait(self.snapshots())).ok();
+        } else {
+            self.tables_saved();
+        }
+        tx.instant();
+    }
+
+    fn apply_change(
+        &mut self,
+        i: usize,
+        change: Change,
+        saved: &BTreeMap<String, String>,
+        synced: &mut Synced,
+        tx: &mut Tx,
+    ) -> bool {
+        let name = change.id;
+        let p = &self.link.places[i];
+        if p.leaving.values().any(|f| *f == name) {
+            return false;
+        }
+        let mut id = match p.id(&name) {
+            Some(id) => id.to_string(),
+            None if change.had.is_some() => return false,
+            None if self.has_id(&name) || tidy_id(&name) != name => self.new_id(),
+            None => name.clone(),
+        };
+        let busy = self.docs.get(self.open).is_some_and(|d| d.id == id)
+            && (self.editing.is_some() || self.is_renaming());
+        let stale = self.is_unsaved(&id) || saved.get(&id) != change.had.as_ref();
+        if stale || (busy && matches!(change.to, To::Remove)) {
+            return false;
+        }
+        let there = match change.to {
+            To::Remove => {
+                if let Some(k) = self.docs.iter().position(|d| d.id == id) {
+                    self.remove_doc(k, tx);
+                }
+                synced.remove(&name);
+                return true;
+            }
+            To::Take(there) => there,
+            To::KeepBoth(there) if !synced.contains_key(&name) => {
+                // A move into a folder we hadn't read yet met a different table of the same
+                // name. The moved one keeps its identity and selection.
+                let p = &mut self.link.places[i];
+                let free = p.free_name(&id);
+                p.files.insert(id, free);
+                id = self.new_id();
+                there
+            }
+            To::KeepBoth(there) => {
+                if let Some(d) = self.docs.iter().find(|d| d.id == id) {
+                    let (title, sheet) = (copy_title(&d.title), d.sheet.clone());
+                    self.add_doc(&title, sheet);
+                    let copy = self.docs[0].id.clone();
+                    self.put_in(&copy, i);
+                    store::save(&mut self.prefs, &self.docs[0]);
+                }
+                there
+            }
+        };
+        self.link.places[i].files.insert(id.clone(), name.clone());
+        synced.insert(name, hash(&there));
+        self.take(&id, there);
+        true
+    }
+
+    /// The next comparison can remove the original once the destination has this very edit.
+    fn finish_moves(&mut self, saved: &BTreeMap<String, String>) {
+        let mut ready = Vec::new();
+        for p in &self.link.places {
+            for id in p.leaving.keys() {
+                let to = &self.link.places[self.location(id)];
+                if to.empty || to.trouble.is_some() {
+                    continue;
+                }
+                let there = to.files.get(id).and_then(|name| to.synced.get(name));
+                if let Some(h) = there
+                    && let Some(here) = saved.get(id).and_then(|s| Saved::parse(s))
+                    && hash(&here) == *h
+                {
+                    ready.push(id.clone());
+                }
+            }
+        }
+        for id in ready {
+            self.release(&id);
         }
     }
 }
@@ -722,7 +1136,7 @@ mod tests {
     /// One computer: its app and its worker, run by hand.
     struct Mac {
         app: App,
-        syncer: Syncer,
+        syncers: BTreeMap<PathBuf, Syncer>,
         tx: Tx,
     }
 
@@ -751,34 +1165,49 @@ mod tests {
         fn new() -> Self {
             Self {
                 app: App::with(Prefs::memory()),
-                syncer: Syncer::default(),
+                syncers: BTreeMap::new(),
                 tx: Tx::default(),
             }
         }
 
         fn joined(shared: &Shared) -> Self {
             let mut mac = Self::new();
-            mac.join(&shared.0);
+            let i = mac.join(&shared.0);
+            if shared.files().is_empty() {
+                for id in ["budget", "books", "trip", "mortgage"] {
+                    mac.app.put_in(id, i);
+                }
+            } else {
+                mac.app.docs.clear();
+                store::save_ids(&mut mac.app.prefs, &[]);
+            }
+            mac.app.save_places();
             mac.sync();
             mac
         }
 
-        fn join(&mut self, dir: &Path) {
-            self.app.keep_in(Some(dir.into()));
-            self.restart();
+        fn join(&mut self, dir: &Path) -> usize {
+            let i = self.app.add_location(dir.into(), place(dir), true);
+            self.app.save_places();
+            i
         }
 
-        /// Loses everything the worker had in memory.
         fn restart(&mut self) {
-            self.app.load_link();
-            self.syncer = Syncer::new(self.app.link.synced.clone());
+            let prefs = std::mem::replace(&mut self.app.prefs, Prefs::memory());
+            self.app = App::with(prefs);
+            self.syncers.clear();
         }
 
         fn round(&mut self) {
-            let snap = self.app.snapshot().unwrap();
-            if let Some(work) = self.syncer.round(&snap, false) {
-                let (done, _) = self.app.absorb(work, &mut self.tx);
-                self.syncer.accepted(&done);
+            let mut batch = Vec::new();
+            for snap in self.app.snapshots() {
+                let syncer = self.syncers.entry(snap.dir.clone()).or_default();
+                if let Some(work) = syncer.round(&snap, false) {
+                    batch.push(work);
+                }
+            }
+            if !batch.is_empty() {
+                self.app.absorb(batch, &mut self.tx);
             }
         }
 
@@ -816,7 +1245,7 @@ mod tests {
 
         a.set("books", "from a");
         b.set("trip", "from b");
-        a.app.new_doc("Fresh", Sheet::default(), &mut a.tx);
+        a.app.new_in(1, "Fresh", Sheet::default(), &mut a.tx);
         let fresh = a.app.doc().id.clone();
         a.sync();
         b.sync();
@@ -879,23 +1308,33 @@ mod tests {
         a.set("trip", "offline");
         a.sync();
         assert_eq!(a.app.docs.len(), 4);
-        assert_eq!(a.app.link.trouble.as_deref(), Some("Folder not found"));
+        assert_eq!(
+            a.app.link.places[1].trouble.as_deref(),
+            Some("Folder not found")
+        );
         assert!(!shared.0.exists());
 
         std::fs::rename(&away, &shared.0).unwrap();
         a.sync();
-        assert_eq!(a.app.link.trouble, None);
+        assert_eq!(a.app.link.places[1].trouble, None);
         assert_eq!(Mac::joined(&shared).cell("trip"), "offline");
 
         for name in shared.files() {
             std::fs::remove_file(shared.0.join(name)).unwrap();
         }
         a.sync();
+        assert!(a.app.link.places[1].empty);
+        assert!(shared.files().is_empty());
+        a.restart();
+        a.sync();
+        assert!(a.app.link.places[1].empty);
+        a.app.resolve_empty(1, true, &mut a.tx);
+        a.sync();
         assert_eq!((a.app.docs.len(), shared.files().len()), (4, 4));
     }
 
     #[test]
-    fn a_second_mac_takes_the_folders_tables_without_its_own_samples() {
+    fn opening_an_existing_folder_leaves_local_tables_alone() {
         let shared = Shared::new("samples");
         let mut a = Mac::joined(&shared);
         a.delete("trip");
@@ -904,16 +1343,22 @@ mod tests {
         let mut b = Mac::new();
         b.set("books", "kept");
         b.app.save();
-        b.join(&shared.0);
+        let i = b.join(&shared.0);
         b.sync();
         a.sync();
-        for mac in [&a, &b] {
-            assert!(mac.doc("trip").is_none());
-            assert_eq!(mac.cell("budget"), "mine");
-            assert_eq!(mac.app.docs.len(), 4);
-        }
-        let copy = a.app.docs.iter().find(|d| d.title == "Reading List (copy)");
-        assert_eq!(a.cell(&copy.unwrap().id), "kept");
+        assert_eq!(b.cell("books"), "kept");
+        assert_eq!(b.app.location("books"), LOCAL);
+        assert_eq!(b.app.docs.len(), 7);
+        let budget = b.app.link.places[i].id("budget").unwrap().to_string();
+        assert_ne!(budget, "budget");
+        assert_eq!(b.cell(&budget), "mine");
+        b.restart();
+        b.set(&budget, "just in the folder");
+        b.sync();
+        a.sync();
+        assert_eq!(a.cell("budget"), "just in the folder");
+        assert_eq!(b.cell("budget"), "");
+        assert_eq!(a.app.docs.len(), 3);
     }
 
     #[test]
@@ -937,10 +1382,16 @@ mod tests {
             let copies = (mac.app.docs.iter()).filter(|d| d.title == "Lisbon in April (copy)");
             assert_eq!(copies.count(), 1);
             assert_eq!(mac.app.docs.len(), 5);
-            assert!(mac.app.link.trouble.is_some());
+            assert!(mac.app.link.places[1].trouble.is_some());
         }
         assert!(std::fs::read_to_string(&books).unwrap().ends_with("Rea"));
         assert!(shared.0.join("notes.json").exists());
+        assert!(
+            shared
+                .0
+                .join("trip (Adam's conflicted copy 2026-12-22).table")
+                .exists()
+        );
     }
 
     #[test]
@@ -968,13 +1419,51 @@ mod tests {
     }
 
     #[test]
-    fn picking_a_drive_makes_a_folder_and_picking_that_folder_reuses_it() {
-        let shared = Shared::new("pick");
-        let dir = settle_on(&shared.0).unwrap();
-        assert_eq!(dir, shared.0.join("Tables"));
-        assert_eq!(settle_on(&shared.0).unwrap(), dir);
-        assert_eq!(settle_on(&dir).unwrap(), dir);
-        assert!(settle_on(&shared.0.join("gone")).is_err());
+    fn two_onedrive_libraries_have_distinct_headings_and_keep_their_own_paths() {
+        let home = Shared::new("onedrive");
+        let storage = home.0.join("Library/CloudStorage");
+        let design = storage.join("OneDrive-TheSameOrganisation-Design");
+        let sales = storage.join("OneDrive-TheSameOrganisation-Sales");
+        std::fs::create_dir_all(&design).unwrap();
+        std::fs::create_dir_all(&sales).unwrap();
+        let found = drives(&home.0);
+        assert_eq!(
+            found,
+            [
+                ("OneDrive (Design)".into(), design),
+                ("OneDrive (Sales)".into(), sales)
+            ]
+        );
+    }
+
+    #[test]
+    fn looking_at_a_drive_defers_creating_the_tables_folder_until_the_first_write() {
+        let home = Shared::new("pick");
+        let cloud = home.0.join("Library/Mobile Documents/com~apple~CloudDocs");
+        let google = home
+            .0
+            .join("Library/CloudStorage/GoogleDrive-t@x.com/My Drive");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::create_dir_all(&google).unwrap();
+        let mut mac = Mac::new();
+        for (name, root) in drives(&home.0) {
+            mac.app.add_drive(root, name);
+        }
+        let dir = cloud.join(FOLDER);
+        let places = &mac.app.link.places;
+        assert_eq!(places.len(), 3);
+        assert_eq!(places[1].dir.as_ref(), Some(&dir));
+        assert_eq!(places[2].dir, Some(google.join(FOLDER)));
+        assert!(!places[LOCAL].can_choose());
+        assert!(!places[1].can_choose());
+        assert!(places[2].can_choose());
+        mac.app.toggle_place(1);
+        mac.sync();
+        assert!(!dir.exists());
+        mac.app.transfer("budget", 1, false, &mut mac.tx);
+        mac.sync();
+        assert_eq!(scan(&dir).unwrap().len(), 1);
+        assert!(!google.join(FOLDER).exists());
         let at = |p: &str| place(Path::new(p));
         assert_eq!(
             at("/Users/t/Library/CloudStorage/GoogleDrive-t@x.com/My Drive/Tables"),
@@ -985,5 +1474,315 @@ mod tests {
             "iCloud Drive"
         );
         assert_eq!(at("/Users/t/Dropbox (Work)/Tables"), "Dropbox (Work)");
+        assert_eq!(
+            at("/Users/t/Library/Mobile Documents/com~apple~CloudDocs/Work/Tables"),
+            "Work"
+        );
+    }
+
+    #[test]
+    fn both_choices_keep_a_new_table_made_while_sync_is_paused() {
+        for restore in [false, true] {
+            let cloud = Shared::new("while-paused");
+            let mut a = Mac::new();
+            let i = a.join(&cloud.0);
+            a.app.transfer("trip", i, false, &mut a.tx);
+            a.sync();
+            std::fs::remove_file(file(&cloud.0, "trip")).unwrap();
+            a.sync();
+            a.app.new_in(i, "New", Sheet::default(), &mut a.tx);
+            let new = a.app.doc().id.clone();
+            a.set(&new, "written offline");
+            a.sync();
+            a.restart();
+            a.sync();
+            assert!(a.app.link.places[i].empty);
+            assert!(cloud.files().is_empty());
+            a.app.resolve_empty(i, restore, &mut a.tx);
+            a.sync();
+            assert_eq!(file(&cloud.0, "trip").exists(), restore);
+            assert!(file(&cloud.0, &new).exists());
+            assert_eq!(a.cell(&new), "written offline");
+        }
+    }
+
+    #[test]
+    fn a_deleted_tables_folder_only_returns_if_asked() {
+        let drive = Shared::new("gone");
+        let dir = drive.0.join(FOLDER);
+        let mut mac = Mac::new();
+        mac.app.add_drive(drive.0.clone(), "Dropbox".into());
+        mac.app.transfer("trip", 1, false, &mut mac.tx);
+        mac.sync();
+        std::fs::remove_dir_all(&dir).unwrap();
+        mac.sync();
+        mac.restart();
+        mac.sync();
+        assert!(mac.app.link.places[1].empty);
+        assert!(!dir.exists());
+        mac.app.resolve_empty(1, true, &mut mac.tx);
+        mac.sync();
+        assert!(file(&dir, "trip").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        mac.sync();
+        mac.app.resolve_empty(1, false, &mut mac.tx);
+        mac.sync();
+        assert!(!dir.exists());
+        assert!(mac.doc("trip").is_none());
+    }
+
+    #[test]
+    fn folders_share_a_drive_heading_but_never_files_or_sync_history() {
+        let drive = Shared::new("folders");
+        let root = &drive.0;
+        let (a, b) = (root.join("folder-a"), root.join("folder-b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert!(chosen(root, root.parent().unwrap()).is_err());
+        assert_eq!(chosen(root, root).unwrap().0, root.join(FOLDER));
+        let mut mac = Mac::new();
+        mac.app.add_drive(root.clone(), "Dropbox".into());
+        let (dir, unused) = chosen(root, &a).unwrap();
+        mac.app.add_folder(1, dir, unused, &mut mac.tx);
+        assert_eq!(mac.app.link.places.len(), 2);
+        assert_eq!(mac.app.link.title(1), "Dropbox");
+        mac.app.transfer("trip", 1, false, &mut mac.tx);
+        mac.sync();
+        assert_eq!(scan(&a).unwrap().len(), 1);
+        assert!(!root.join(FOLDER).exists());
+
+        for path in [&b, &a, &b] {
+            let (dir, unused) = chosen(root, path).unwrap();
+            mac.app.add_folder(1, dir, unused, &mut mac.tx);
+        }
+        mac.app.transfer("books", 2, false, &mut mac.tx);
+        mac.app.toggle_place(2);
+        mac.app.fold_drive(1);
+        mac.sync();
+        mac.restart();
+        mac.app.add_drive(root.clone(), "Dropbox".into());
+        mac.sync();
+        assert_eq!(mac.app.link.groups(false), [vec![0], vec![1, 2]]);
+        assert_eq!(mac.app.link.title(1), "Dropbox › folder-a");
+        assert_eq!(mac.app.link.title(2), "Dropbox › folder-b");
+        assert!(mac.app.link.places[1].folded);
+        assert!(mac.app.link.places[2].closed);
+        assert!(file(&a, "trip").exists());
+        assert!(file(&b, "books").exists());
+        assert_eq!(scan(&b).unwrap().len(), 1);
+
+        mac.app.toggle_visibility(&[1, 2], &mut mac.tx);
+        mac.restart();
+        mac.sync();
+        assert_eq!(mac.app.link.groups(false), [vec![0]]);
+        mac.app.toggle_visibility(&[1], &mut mac.tx);
+        assert_eq!(mac.app.link.groups(false), [vec![0], vec![1]]);
+        assert!(file(&a, "trip").exists() && file(&b, "books").exists());
+        assert!(!root.join(FOLDER).exists());
+    }
+
+    #[test]
+    fn an_existing_default_folder_is_kept_when_another_is_added() {
+        let drive = Shared::new("existing-default");
+        let root = &drive.0;
+        let old = root.join(FOLDER);
+        let new = root.join("Work");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        let mut mac = Mac::new();
+        let budget = Saved::of(mac.doc("budget").unwrap());
+        std::fs::write(file(&old, "budget"), budget.json()).unwrap();
+        mac.app.add_drive(root.clone(), "Dropbox".into());
+        let (dir, unused) = chosen(root, &new).unwrap();
+        mac.app.add_folder(1, dir, unused, &mut mac.tx);
+        assert_eq!(mac.app.link.title(1), "Dropbox › Tables");
+        assert_eq!(mac.app.link.title(2), "Dropbox › Work");
+        mac.sync();
+        assert_eq!(scan(&old).unwrap().len(), 1);
+        assert!(scan(&new).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_table_placed_in_a_folder_ever_goes_there() {
+        let cloud = Shared::new("five");
+        let mut a = Mac::new();
+        a.app.new_doc("Private", Sheet::default(), &mut a.tx);
+        let i = a.join(&cloud.0);
+        a.sync();
+        assert_eq!(a.app.docs.len(), 5);
+        assert!(cloud.files().is_empty());
+
+        a.app.transfer("trip", i, false, &mut a.tx);
+        a.app.toggle_place(i);
+        a.sync();
+        a.restart();
+        assert!(a.app.link.places[i].closed);
+        assert_eq!(a.app.location("trip"), i);
+        a.set("budget", "only here");
+        a.sync();
+        assert_eq!(cloud.files(), ["trip.table"]);
+        a.app.duplicate_doc("trip", &mut a.tx);
+        let copy = a.app.doc().id.clone();
+        a.sync();
+        assert_eq!(cloud.files().len(), 2);
+
+        a.delete("trip");
+        a.delete(&copy);
+        a.sync();
+        a.restart();
+        a.sync();
+        assert!(cloud.files().is_empty());
+        assert_eq!(a.app.docs.len(), 4);
+        assert!(!a.app.link.places[i].empty);
+        a.app.restore("trip", &mut a.tx);
+        a.sync();
+        assert_eq!(cloud.files(), ["trip.table"]);
+        a.app.transfer("trip", LOCAL, false, &mut a.tx);
+        a.sync();
+        assert!(cloud.files().is_empty());
+        a.app.undo(&mut a.tx, false);
+        a.sync();
+        assert_eq!(cloud.files(), ["trip.table"]);
+    }
+
+    #[test]
+    fn keeping_an_emptied_drive_empty_only_trashes_its_tables() {
+        let cloud = Shared::new("keep-empty");
+        let other = Shared::new("unrelated");
+        let mut a = Mac::new();
+        let i = a.join(&cloud.0);
+        let j = a.join(&other.0);
+        a.app.transfer("budget", i, false, &mut a.tx);
+        a.app.transfer("books", i, false, &mut a.tx);
+        a.app.transfer("trip", j, false, &mut a.tx);
+        a.sync();
+        for name in cloud.files() {
+            std::fs::remove_file(cloud.0.join(name)).unwrap();
+        }
+        a.sync();
+        a.set("trip", "still syncing");
+        a.sync();
+        assert!(a.app.link.places[i].empty);
+        assert!(cloud.files().is_empty());
+        assert!(
+            std::fs::read_to_string(file(&other.0, "trip"))
+                .unwrap()
+                .contains("still syncing")
+        );
+        a.app.resolve_empty(i, false, &mut a.tx);
+        a.sync();
+        a.restart();
+        a.sync();
+        assert!(cloud.files().is_empty());
+        assert_eq!((a.app.docs.len(), a.app.deleted.len()), (2, 2));
+        assert_eq!(a.app.location("mortgage"), LOCAL);
+        a.app.restore("books", &mut a.tx);
+        a.sync();
+        assert_eq!(cloud.files(), ["books.table"]);
+    }
+
+    #[test]
+    fn a_move_waits_for_the_destination_and_survives_a_restart() {
+        let from = Shared::new("from");
+        let to = Shared::new("to");
+        let mut a = Mac::joined(&from);
+        let i = a.join(&to.0);
+        std::fs::remove_dir(&to.0).unwrap();
+        a.app.transfer("trip", i, false, &mut a.tx);
+        a.sync();
+        a.restart();
+        a.sync();
+        assert_eq!(from.files().len(), 4);
+        assert!(a.app.link.places[i].trouble.is_some());
+        a.set("trip", "on its way");
+        a.sync();
+        std::fs::create_dir(&to.0).unwrap();
+        a.sync();
+        assert_eq!(to.files(), ["trip.table"]);
+        assert_eq!(from.files().len(), 3);
+        assert!(
+            std::fs::read_to_string(file(&to.0, "trip"))
+                .unwrap()
+                .contains("on its way")
+        );
+        a.restart();
+        a.sync();
+        assert_eq!(a.app.docs.len(), 4);
+        assert_eq!(a.app.location("trip"), i);
+    }
+
+    #[test]
+    fn a_move_into_an_unopened_folder_never_overwrites_its_namesake() {
+        let from = Shared::new("from-collision");
+        let to = Shared::new("to-collision");
+        let mut a = Mac::joined(&from);
+        let mut b = Mac::joined(&to);
+        b.set("trip", "theirs");
+        b.sync();
+        a.set("trip", "ours");
+        a.sync();
+        let i = a.join(&to.0);
+        a.app.transfer("trip", i, false, &mut a.tx);
+        a.sync();
+        a.restart();
+        a.sync();
+        b.sync();
+        assert_eq!(a.cell("trip"), "ours");
+        assert_eq!(b.cell("trip"), "theirs");
+        assert_eq!(a.app.location("trip"), i);
+        assert_eq!(to.files().len(), 5);
+        assert_eq!(from.files().len(), 3);
+    }
+
+    #[test]
+    fn an_existing_library_keeps_its_synced_tables_and_private_edits_apart() {
+        let shared = Shared::new("legacy");
+        let mut a = Mac::new();
+        let budget = Saved::of(a.doc("budget").unwrap());
+        std::fs::write(file(&shared.0, "budget"), budget.json()).unwrap();
+        let synced = Synced::from([("budget".to_string(), hash(&budget))]);
+        a.app
+            .prefs
+            .set("folder", &shared.0.display().to_string())
+            .unwrap();
+        a.app
+            .prefs
+            .set("synced", &serde_json::to_string(&synced).unwrap())
+            .unwrap();
+        a.restart();
+        a.sync();
+        assert_eq!(a.app.location("budget"), 1);
+        assert_eq!(a.app.location("books"), LOCAL);
+        a.set("books", "private");
+        a.set("budget", "kept in the folder");
+        a.sync();
+        a.restart();
+        a.sync();
+        assert_eq!(shared.files(), ["budget.table"]);
+        assert!(a.app.prefs.get::<String>("folder").is_none());
+        assert_eq!(a.cell("books"), "private");
+        assert!(
+            std::fs::read_to_string(file(&shared.0, "budget"))
+                .unwrap()
+                .contains("kept in the folder")
+        );
+    }
+
+    #[test]
+    fn a_library_can_stay_empty_between_runs() {
+        let shared = Shared::new("no-docs");
+        let mut a = Mac::joined(&shared);
+        for id in ["trip", "budget", "books", "mortgage"] {
+            a.delete(id);
+        }
+        a.sync();
+        a.restart();
+        a.sync();
+        assert!(a.app.docs.is_empty());
+        assert!(shared.files().is_empty());
+        assert_eq!(a.app.deleted.len(), 4);
+        a.app.restore("budget", &mut a.tx);
+        a.sync();
+        assert_eq!(shared.files(), ["budget.table"]);
     }
 }

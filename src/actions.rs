@@ -2,7 +2,9 @@
 
 use rune::{Key, KeyEvent, PopupItem, PopupMenu, Tx};
 
-use crate::app::{App, Clip, Popover};
+#[cfg(unix)]
+use crate::app::Popover;
+use crate::app::{App, Clip};
 use crate::edit::Place;
 use crate::engine::{
     Cell, Format, HAlign, Pos, Rect, Splice, Style, Tint, Value, col_name, delimited,
@@ -80,7 +82,20 @@ impl App {
                 ('x', _) => "cut",
                 ('b', _) => "bold",
                 ('i', _) => "italic",
-                ('d', _) => "fill-down",
+                ('d', _) => {
+                    if !shift
+                        && self.sidebar
+                        && !self.showing_deleted
+                        && let Some(id) = tx
+                            .focused()
+                            .and_then(|key| key.strip_prefix("table-"))
+                            .map(str::to_owned)
+                    {
+                        self.duplicate_doc(&id, tx);
+                        return true;
+                    }
+                    "fill-down"
+                }
                 ('r', _) => "fill-right",
                 ('a', _) => "select-all",
                 _ => return false,
@@ -88,6 +103,12 @@ impl App {
             return self.command(id, tx);
         }
         if tx.text_focused() || self.editing.is_some() {
+            return false;
+        }
+        if !self.has_table() {
+            if ev.key == Key::Escape {
+                self.showing_deleted = false;
+            }
             return false;
         }
         if let Some(step) = grid::arrow(&ev.key) {
@@ -132,6 +153,24 @@ impl App {
                 self.showing_deleted = !self.showing_deleted && !self.deleted.is_empty();
                 return true;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            id if id.starts_with("location:") => {
+                if let Ok(i) = id["location:".len()..].parse::<usize>()
+                    && i < self.link.places.len()
+                {
+                    self.toggle_visibility(&[i], tx);
+                }
+                return true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            id if id.starts_with("folder:") => {
+                if let Ok(i) = id["folder:".len()..].parse::<usize>()
+                    && i < self.link.places.len()
+                {
+                    self.choose_folder(i, tx);
+                }
+                return true;
+            }
             #[cfg(unix)]
             "agents" => {
                 // The panel opens from the sidebar.
@@ -140,6 +179,22 @@ impl App {
                 self.popover = Some(Popover::Agents);
                 return true;
             }
+            "new" => {
+                self.new_doc("", Default::default(), tx);
+                return true;
+            }
+            "undo" | "redo" => {
+                self.commit(tx);
+                self.undo(tx, id == "redo");
+                return true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "import" => {
+                self.settle(tx);
+                self.import(tx);
+                return true;
+            }
+            _ if !self.has_table() => return false,
             "sum" | "average" | "count" | "min" | "max" if self.editing.is_none() => {
                 self.total(id, tx);
                 return true;
@@ -159,8 +214,6 @@ impl App {
         };
         let (w, h) = (i64::from(r.cols()), i64::from(r.rows()));
         match id {
-            "new" => self.new_doc("", Default::default(), tx),
-            "undo" | "redo" => self.undo(tx, id == "redo"),
             "copy" | "cut" => self.copy(id == "cut", tx),
             "paste" => tx.request_paste(),
             "clear" => self.change(tx, |s| s.clear(r)),
@@ -214,11 +267,11 @@ impl App {
             "fill-right" => self.fill_edge(false, tx),
             "copy-csv" => tx.copy(self.csv()),
             #[cfg(not(target_arch = "wasm32"))]
-            "import" => self.import(tx),
-            #[cfg(not(target_arch = "wasm32"))]
             "export" => self.export(tx),
             #[cfg(not(target_arch = "wasm32"))]
-            "folder" => self.pick_place(id, tx),
+            id if id.starts_with("move:") => {
+                self.transfer_pick(&self.doc().id.clone(), id, tx);
+            }
             "duplicate" => {
                 let id = self.doc().id.clone();
                 self.duplicate_doc(&id, tx);
@@ -391,6 +444,9 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str, tx: &mut Tx) {
+        if !self.has_table() {
+            return;
+        }
         self.commit(tx);
         let at = self.sel().rect();
         // Line endings may come back changed from the system clipboard.
@@ -644,8 +700,123 @@ pub fn more_menu(app: &App) -> PopupMenu {
     let m = m
         .item(PopupItem::new("import", "Import CSV…"))
         .item(PopupItem::new("export", "Export CSV…"));
-    m.item(PopupItem::new("copy-csv", "Copy Table as CSV"))
-        .separator()
-        .item(PopupItem::new("duplicate", "Duplicate Table"))
+    let m = m
+        .item(PopupItem::new("copy-csv", "Copy Table as CSV"))
+        .separator();
+    #[cfg(not(target_arch = "wasm32"))]
+    let m = app.transfer_menu(&app.doc().id, m);
+    m.item(PopupItem::new("duplicate", "Duplicate Table"))
         .item(PopupItem::new("delete", "Delete Table").destructive(true))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl App {
+    pub fn folder_menu(&self, places: &[usize], moving: Option<&str>) -> PopupMenu {
+        let from = moving.map(|id| self.location(id));
+        PopupMenu::new().items(places.iter().map(|&j| {
+            let p = &self.link.places[j];
+            PopupItem::new(j.to_string(), p.folder())
+                .enabled(from != Some(j) && (from.is_none() || !p.empty))
+        }))
+    }
+
+    pub fn locations_menu(&self) -> PopupMenu {
+        let many = self.link.visible().count() > 1;
+        let groups = self.link.groups(true);
+        let mut menu = PopupMenu::new().items(groups.iter().flatten().map(|&i| {
+            let p = &self.link.places[i];
+            let item = PopupItem::new(format!("location:{i}"), self.link.title(i))
+                .checked(!p.hidden)
+                .enabled(many || p.hidden);
+            if p.warning() {
+                item.badge("Sync paused")
+            } else {
+                item
+            }
+        }));
+        let mut drives = groups
+            .iter()
+            .map(|g| g[0])
+            .filter(|&i| self.link.places[i].can_choose())
+            .peekable();
+        if drives.peek().is_some() {
+            menu = menu.separator().items(drives.map(|i| {
+                let name = &self.link.places[i].name;
+                PopupItem::new(format!("folder:{i}"), format!("Add Folder in {name}…"))
+            }));
+        }
+        menu
+    }
+
+    pub fn location_menu(
+        &self,
+        places: &[usize],
+        nested: bool,
+        at: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        let i = places[0];
+        let p = &self.link.places[i];
+        let dir = if places.len() > 1 { &p.root } else { &p.dir };
+        let mut menu = PopupMenu::new();
+        if dir.is_some() {
+            menu = menu.item(PopupItem::new("show", "Show in Finder"));
+            if !nested && p.can_choose() {
+                menu = menu.item(PopupItem::new("folder", "Add Folder…"));
+            }
+            menu = menu.separator();
+        }
+        let can_hide = self.link.visible().any(|(j, _)| !places.contains(&j));
+        menu = menu.item(PopupItem::new("hide", "Hide from Sidebar").enabled(can_hide));
+        let places = places.to_vec();
+        let dir = dir.clone();
+        tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
+            Some("show") => {
+                if let Some(dir) = &dir {
+                    let _ = tx.open_path(if dir.exists() {
+                        dir.as_path()
+                    } else {
+                        dir.parent().unwrap_or(dir)
+                    });
+                }
+            }
+            Some("folder") => s.choose_folder(i, tx),
+            Some("hide") => s.toggle_visibility(&places, tx),
+            _ => {}
+        });
+    }
+
+    pub fn transfer_menu(&self, id: &str, menu: PopupMenu) -> PopupMenu {
+        let here = self.location(id);
+        let mut choices = PopupMenu::new();
+        for group in self.link.groups(false) {
+            let item = |i: usize, title: &str| {
+                PopupItem::new(format!("move:{i}"), title).enabled(!self.link.places[i].empty)
+            };
+            let first = &self.link.places[group[0]];
+            if group.len() > 1 {
+                let folders = group
+                    .into_iter()
+                    .filter(|&i| i != here)
+                    .map(|i| item(i, &self.link.places[i].folder()));
+                choices = choices.submenu(&first.name, PopupMenu::new().items(folders));
+            } else if group[0] != here {
+                choices = choices.item(item(group[0], &first.name));
+            }
+        }
+        if choices.entries().is_empty() {
+            menu
+        } else {
+            menu.submenu("Move To", choices).separator()
+        }
+    }
+
+    pub fn transfer_pick(&mut self, id: &str, picked: &str, tx: &mut Tx) {
+        if let Some(place) = picked.strip_prefix("move:")
+            && let Ok(i) = place.parse::<usize>()
+            && i < self.link.places.len()
+        {
+            self.transfer(id, i, false, tx);
+        }
+    }
 }

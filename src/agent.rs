@@ -72,7 +72,7 @@ pub fn tools() -> Vec<Json> {
     vec![
         tool(
             "list_tables",
-            "List every table's id and name, most recently edited first, and which one is on screen.",
+            "List each table's id, name and location, most recently edited first, and which one is on screen.",
             true,
             &[],
             json!({}),
@@ -91,7 +91,7 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "create_table",
-            "Make a new table, optionally with cells from A1.",
+            "Make a new table on this Mac, optionally with cells from A1.",
             false,
             &["title"],
             json!({
@@ -358,8 +358,9 @@ fn list(app: &App) -> Json {
         json!({
             "id": d.id,
             "title": d.title,
+            "location": app.link.title(app.location(&d.id)),
             "used": used(&d.sheet).map(|r| r.to_string()),
-            "on_screen": i == app.open,
+            "on_screen": i == app.open && app.has_table(),
         })
     });
     json!({"tables": tables.collect::<Vec<_>>()})
@@ -629,6 +630,9 @@ fn open(app: &mut App, a: Open, tx: &mut Tx) -> Reply {
     let i = find(app, &a.table)?;
     not_typing(app, app.open)?;
     let id = app.docs[i].id.clone();
+    if app.link.places[app.location(&id)].hidden {
+        app.reveal_doc(&id, tx);
+    }
     app.select_doc(&id, tx);
     Ok(json!({"id": id}))
 }

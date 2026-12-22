@@ -2,17 +2,14 @@
 //! a browser.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use rune::prefs::Prefs;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{Cell, Pos, Sheet, Style};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::sync::Synced;
+use crate::sync::{Location, Synced};
 
 pub struct Doc {
     pub id: String,
@@ -164,15 +161,23 @@ pub fn load_link(prefs: &Prefs) -> (Option<PathBuf>, Synced) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_link(prefs: &mut Prefs, dir: Option<&Path>, synced: &Synced) {
-    let Some(dir) = dir else {
+pub fn locations(prefs: &Prefs) -> Option<Vec<Location>> {
+    let list = prefs.get::<String>("locations")?;
+    let places: Vec<Location> = serde_json::from_str(&list).ok()?;
+    places.first()?.dir.is_none().then_some(places)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_locations(prefs: &mut Prefs, places: &[Location]) {
+    if let Ok(list) = serde_json::to_string(places)
+        && prefs.get::<String>("locations").as_ref() != Some(&list)
+        && prefs.set("locations", &list).is_ok()
+        && prefs.get::<String>(FOLDER).is_some()
+    {
+        // An older version mustn't send the whole library to the old folder on downgrade.
         prefs.remove(FOLDER).ok();
         prefs.remove(SYNCED).ok();
-        return;
-    };
-    let synced = serde_json::to_string(synced).unwrap_or_default();
-    prefs.set(SYNCED, &synced).ok();
-    prefs.set(FOLDER, &dir.to_string_lossy().into_owned()).ok();
+    }
 }
 
 pub fn save_ids(prefs: &mut Prefs, docs: &[Doc]) -> bool {

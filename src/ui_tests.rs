@@ -825,3 +825,272 @@ fn a_press_connects_an_installed_app_and_another_disconnects_it() {
     assert!(!std::fs::read_to_string(&kept).unwrap().contains("Tables"));
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_sidebar_moves_copies_and_searches_across_collapsed_places() {
+    use rune::PhysicalInput;
+
+    let mut w = Window::open();
+    w.rt.update(|s, _| {
+        s.add_location("Example/Tables".into(), "iCloud Drive".into(), false);
+    });
+    w.frames(3);
+    w.click("place-1");
+    assert_eq!(w.rt.state.location("budget"), 0);
+    w.click("place-1");
+
+    // A closed place can take a drop. The sheet stays open, including its selection.
+    w.click_cell("B4");
+    let from = w.rt.find("table-budget").unwrap();
+    let to = w.rt.find("place-1").unwrap();
+    w.drag(from, to);
+    assert_eq!(w.rt.state.location("budget"), 1);
+    assert_eq!(w.rt.state.doc().id, "budget");
+    assert_eq!(w.selected(), "B4");
+    assert!(!w.rt.state.link.places[1].closed);
+    assert_eq!(w.rt.state.docs.len(), 4);
+    assert!(w.rt.state.link.over.is_none());
+
+    w.click("place-1");
+    assert!(w.rt.find("table-budget").is_none());
+    w.click("search");
+    w.keys("groceries");
+    assert!(w.rt.find("table-budget").is_some());
+    assert!(w.rt.find("table-trip").is_none());
+    w.click("clear-search");
+    assert!(w.rt.find("table-budget").is_none());
+
+    w.frames(30);
+    // Holding Option leaves the original in place and gives the copy an id of its own.
+    let from = w.rt.find("table-trip").unwrap();
+    let to = w.rt.find("place-1").unwrap();
+    w.rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
+    w.drag(from, to);
+    w.rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    let copy = w.rt.state.doc().id.clone();
+    assert_ne!(copy, "trip");
+    assert_eq!(w.rt.state.doc().title, "Lisbon in April");
+    assert_eq!(w.rt.state.location("trip"), 0);
+    assert_eq!(w.rt.state.location(&copy), 1);
+    assert_eq!(w.rt.state.docs.len(), 5);
+    w.cmd('z');
+    assert_eq!(w.rt.state.docs.len(), 4);
+
+    w.click("new-in-1");
+    assert_eq!(w.rt.state.location(&w.rt.state.doc().id), 1);
+    w.cmd('n');
+    assert_eq!(w.rt.state.location(&w.rt.state.doc().id), 0);
+}
+
+#[test]
+fn deleting_the_last_table_leaves_an_empty_window() {
+    let mut w = Window::open();
+    for _ in 0..4 {
+        w.rt.update(|s, tx| {
+            s.command("delete", tx);
+        });
+        w.frames(2);
+    }
+    assert!(w.rt.state.docs.is_empty());
+    assert!(w.rt.find("create-first").is_some());
+    w.keys("a\t\n");
+    w.cmd('b');
+    assert!(w.rt.state.docs.is_empty());
+    w.cmd('z');
+    assert_eq!(w.rt.state.docs.len(), 1);
+    assert_eq!(w.rt.state.doc().id, "books");
+    w.rt.update(|s, tx| s.delete_doc("books", tx));
+    w.frames(3);
+    w.click("create-first");
+    assert_eq!(w.rt.state.docs.len(), 1);
+    w.keys("Back\n");
+    assert_eq!(w.input("A1"), "Back");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_count_doubles_as_new_table_even_beside_a_sync_warning() {
+    let mut w = Window::open();
+    w.rt.update(|s, tx| {
+        let i = s.add_location("Example/Tables".into(), "iCloud Drive".into(), true);
+        s.transfer("trip", i, false, tx);
+        s.link.places[i].synced.insert("trip".into(), 1);
+    });
+    w.frames(20);
+    let at = w.rt.find("table-trip").unwrap();
+    let plus = w.rt.find("new-in-1").unwrap();
+    let count = w.rt.find("count-1").unwrap();
+    assert_eq!(count, plus);
+    w.rt.pointer_move(count.0, count.1);
+    w.frames(20);
+    assert_eq!(w.rt.find("count-1"), Some(plus));
+    w.rt.update(|s, _| s.link.places[1].empty = true);
+    w.frames(20);
+    assert_eq!(w.rt.find("table-trip"), Some(at));
+    assert_eq!(w.rt.find("warning-1"), Some(plus));
+    let beside = w.rt.find("count-1").unwrap();
+    assert_eq!(w.rt.find("new-in-1"), Some(beside));
+    assert_eq!(beside, (plus.0 - 30.0, plus.1));
+    assert!(w.rt.find("sync-panel").is_none());
+    w.click("warning-1");
+    assert!(w.rt.find("resolve-1-true").is_some());
+    assert!(w.rt.find("resolve-1-false").is_some());
+    w.press(Key::Escape, Mods::NONE);
+    w.frames(20);
+    assert!(w.rt.find("sync-panel").is_none());
+    assert!(w.rt.state.link.places[1].empty);
+    w.click("new-in-1");
+    let new = w.rt.state.doc().id.clone();
+    assert_eq!(w.rt.state.location(&new), 1);
+    assert!(w.rt.find("warning-1").is_some());
+    w.click("place-1");
+    w.frames(20);
+    assert!(w.rt.find("table-trip").is_none());
+    w.click("warning-1");
+    w.frames(20);
+    w.click("resolve-1-false");
+    w.frames(20);
+    assert!(w.rt.find("warning-1").is_none());
+    assert_eq!(w.rt.find("count-1"), Some(count));
+    assert_eq!(w.rt.state.doc().id, new);
+    assert_eq!(w.rt.state.deleted[0].doc.id, "trip");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Window {
+    fn right_click(&mut self, key: &str) {
+        let (x, y) = self.rt.find(key).unwrap();
+        self.rt.pointer_move(x, y);
+        self.rt.secondary_down(x, y);
+        self.rt.secondary_up(x, y);
+        self.frames(3);
+    }
+
+    fn pick(&mut self, id: &str) {
+        if rune::popup_menu_supported() {
+            self.rt.resolve_popup(Some(id)).unwrap();
+        } else {
+            self.click(&format!("menu-item-{id}"));
+        }
+        self.frames(20);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_locations_menu_brings_back_a_hidden_drive_or_this_mac() {
+    let mut w = Window::open();
+    w.rt.update(|s, _| {
+        s.add_drive("Example/com~apple~CloudDocs".into(), "iCloud Drive".into());
+        s.add_drive("Example/Dropbox".into(), "Dropbox".into());
+    });
+    w.frames(3);
+    w.right_click("place-2");
+    w.pick("hide");
+    assert!(w.rt.find("place-2").is_none());
+    w.right_click("place-0");
+    w.pick("hide");
+    assert!(w.rt.find("table-budget").is_none());
+    assert!(w.rt.find("create-first").is_some());
+    w.cmd('n');
+    let app = &w.rt.state;
+    assert_eq!(app.location(&app.doc().id), 1);
+    assert_eq!(app.location("budget"), 0);
+    assert_eq!(app.docs.len(), 5);
+    w.click("locations");
+    w.pick("location:0");
+    assert!(w.rt.find("table-budget").is_some());
+    w.click("locations");
+    w.pick("location:2");
+    assert!(w.rt.find("place-2").is_some());
+    assert!(!w.rt.state.link.places[2].watching);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_second_folder_adds_one_level_and_each_row_menu_acts_on_its_own_table() {
+    let mut w = Window::open();
+    w.rt.update(|s, tx| {
+        s.add_drive("Example/Dropbox".into(), "Dropbox".into());
+        s.add_folder(1, "Example/Dropbox/folder-a".into(), true, tx);
+    });
+    w.frames(5);
+    assert!(w.rt.find("drive-1").is_none());
+    w.rt.update(|s, tx| {
+        s.add_folder(1, "Example/Dropbox/folder-b".into(), true, tx);
+    });
+    w.frames(15);
+    assert!(w.rt.find("drive-1").is_some());
+    w.click("drive-1");
+    assert!(w.rt.find("place-1").is_none() && w.rt.find("place-2").is_none());
+    w.click("drive-1");
+    w.frames(20);
+    assert!(w.rt.find("place-1").is_some() && w.rt.find("place-2").is_some());
+    assert_eq!(w.rt.state.doc().id, "budget");
+    w.right_click("table-trip");
+    assert_eq!(w.rt.state.menu_table.as_deref(), Some("trip"));
+    w.pick("move:2");
+    assert!(w.rt.state.menu_table.is_none());
+    assert_eq!(w.rt.state.location("budget"), 0);
+    assert_eq!(w.rt.state.location("trip"), 2);
+    w.right_click("table-books");
+    w.pick("duplicate");
+    assert_eq!(w.rt.state.doc().title, "Reading List copy");
+    w.right_click("table-trip");
+    w.pick("new");
+    assert_eq!(w.rt.state.location(&w.rt.state.doc().id), 2);
+    w.click("new-drive-1");
+    w.pick("1");
+    assert_eq!(w.rt.state.location(&w.rt.state.doc().id), 1);
+    let from = w.rt.find("table-budget").unwrap();
+    let to = w.rt.find("drive-1").unwrap();
+    w.drag(from, to);
+    w.pick("2");
+    assert_eq!(w.rt.state.location("budget"), 2);
+    w.right_click("place-2");
+    w.pick("hide");
+    assert!(w.rt.find("drive-1").is_none() && w.rt.find("place-1").is_some());
+}
+
+#[test]
+fn command_d_duplicates_a_sidebar_table_and_fills_down_in_the_grid() {
+    let mut w = Window::open();
+    w.click("table-trip");
+    w.cmd('d');
+    assert_eq!(w.rt.state.doc().title, "Lisbon in April copy");
+    assert_eq!(w.rt.state.docs.len(), 5);
+    w.click("table-budget");
+    w.click_cell("A3");
+    w.cmd('d');
+    assert_eq!(w.input("A3"), w.input("A2"));
+    assert_eq!(w.rt.state.docs.len(), 5);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_arrow_shares_the_icon_and_folders_line_up_with_drives() {
+    let mut w = Window::open();
+    w.rt.update(|s, tx| {
+        s.add_drive("Example/Dropbox".into(), "Dropbox".into());
+        s.add_folder(1, "Example/Dropbox/Travel".into(), true, tx);
+        s.add_folder(1, "Example/Dropbox/Work".into(), true, tx);
+        s.transfer("trip", 1, false, tx);
+    });
+    w.frames(20);
+    let at = |w: &Window, key| w.rt.find(key).unwrap();
+    let (x, y) = at(&w, "icon-place-1");
+    assert_eq!(x, at(&w, "icon-drive-1").0);
+    assert_eq!(x, at(&w, "icon-place-0").0);
+    let positions =
+        |w: &Window| ["name-1-false", "count-1", "new-in-1", "table-trip"].map(|k| at(w, k));
+    let before = positions(&w);
+    w.rt.pointer_move(x, y);
+    w.frames(15);
+    assert_eq!(positions(&w), before);
+    w.click("icon-place-1");
+    assert!(w.rt.find("table-trip").is_none());
+    w.click("place-1");
+    w.frames(20);
+    assert_eq!(positions(&w), before);
+}

@@ -6,7 +6,7 @@ Tables is a minimal, native spreadsheet app for macOS. It's like Apple Notes for
 - Currency, percent and date formats, text styles, and cell colors.
 - Sorting, filling, and undo.
 - CSV import and export.
-- Tables kept on your Mac, or in Dropbox, iCloud Drive or any other folder you choose.
+- Keep each table on your Mac, in iCloud Drive, or in a folder on a drive like Dropbox.
 - A built-in MCP server, so you can modify tables from Claude or ChatGPT.
 
 Tables is written in Rust with [Rune](https://github.com/anomalyco/rune).
@@ -21,6 +21,12 @@ Tables is written in Rust with [Rune](https://github.com/anomalyco/rune).
 ## Installing Tables
 
 [Download Tables](https://github.com/taylorotwell/tables/releases/latest/download/Tables.zip), unzip it, and move it to your Applications folder. It requires a Mac with Apple silicon.
+
+## Keeping Tables
+
+Point to the count beside a location and click + to make a table there. Drag a table to move it, or hold Option as you drag to copy it. Opening a drive leaves your other tables where they are.
+
+Tables uses a folder called `Tables` in iCloud Drive. On other drives, you can also right-click the drive and choose Add Folder. Use Locations at the bottom of the sidebar to show or hide a drive or folder. Hidden tables keep syncing.
 
 ## Connecting Your Agents
 

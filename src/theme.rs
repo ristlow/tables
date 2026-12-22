@@ -29,6 +29,8 @@ pub struct Theme {
     pub field: Color,
     pub panel: Color,
     pub shadow: Color,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub warning: Color,
     pub danger: Color,
 }
 
@@ -53,6 +55,8 @@ pub fn theme(dark: bool) -> Theme {
             field: Color::srgba(0xFFFFFF14),
             panel: c(0x2C2C2F),
             shadow: Color::srgba(0x00000073),
+            #[cfg(not(target_arch = "wasm32"))]
+            warning: c(0xFF9F0A),
             danger: c(0xFF6961),
         }
     } else {
@@ -74,6 +78,8 @@ pub fn theme(dark: bool) -> Theme {
             field: Color::srgba(0x0000000D),
             panel: c(0xFFFFFF),
             shadow: Color::srgba(0x00000026),
+            #[cfg(not(target_arch = "wasm32"))]
+            warning: c(0xCF6300),
             danger: c(0xD70015),
         }
     }
@@ -213,7 +219,6 @@ pub mod icons {
         SIDEBAR r#"<rect x="2.5" y="4" width="15" height="12" rx="2.5"/><path d="M7.75 4v12"/>"#;
         COMPOSE r#"<path d="M16.5 10.5v4a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h4"/><path d="M8.5 11.5l.5-2.5 6.6-6.6 2 2L11 11z"/>"#;
         SEARCH r#"<circle cx="8.75" cy="8.75" r="5"/><path d="M12.5 12.5l4 4"/>"#;
-        DOWNLOAD r#"<circle cx="10" cy="10" r="7"/><path d="M10 6.5v7M7 10.5l3 3 3-3"/>"#;
         BOLD r#"<path stroke-width="2" d="M6.25 4h4.5a3 3 0 0 1 0 6h-4.5zM6.25 10h5.25a3 3 0 0 1 0 6H6.25z"/>"#;
         ITALIC r#"<path d="M8.5 4h6M5.5 16h6M11.5 4l-3 12"/>"#;
         LEFT r#"<path d="M3.5 5h13M3.5 10h8M3.5 15h11"/>"#;
@@ -226,11 +231,21 @@ pub mod icons {
         BUCKET r#"<path d="M9 3.5l6.5 6.5-5.4 5.4a1.5 1.5 0 0 1-2.1 0l-4.4-4.4a1.5 1.5 0 0 1 0-2.1zM3.4 10h12M7 1.75L9 3.5"/><path d="M17.25 13.25s1.25 1.5 1.25 2.4a1.25 1.25 0 0 1-2.5 0c0-.9 1.25-2.4 1.25-2.4z"/>"#;
         TRASH r#"<path d="M3.5 5.5h13M7.5 5.5V4.5a2 2 0 0 1 2-2h1a2 2 0 0 1 2 2v1M5 5.5l.75 9.6a1.5 1.5 0 0 0 1.5 1.4h5.5a1.5 1.5 0 0 0 1.5-1.4L15 5.5M8 8.5v5M10 8.5v5M12 8.5v5"/>"#;
         COPY r#"<rect x="7" y="7" width="9.5" height="9.5" rx="2"/><path d="M4.75 13A1.75 1.75 0 0 1 3.5 11.25V5.5a2 2 0 0 1 2-2h5.75A1.75 1.75 0 0 1 13 4.75"/>"#;
-        CLOUD r#"<path d="M6 15.5a3.75 3.75 0 0 1-.6-7.45 4.75 4.75 0 0 1 9.2.95 3.3 3.3 0 0 1-.35 6.5z"/>"#;
-        LAPTOP r#"<rect x="4" y="4.5" width="12" height="8.5" rx="1.5"/><path d="M2.5 15.5h15"/>"#;
-        SPARK r#"<path d="M8.5 3.5c.6 4 1.9 5.3 5.9 5.9-4 .6-5.3 1.9-5.9 5.9-.6-4-1.9-5.3-5.9-5.9 4-.6 5.3-1.9 5.9-5.9zM15.5 13v4M13.5 15h4"/>"#;
         CLOSE r#"<path d="M6 6l8 8M14 6l-8 8"/>"#;
         CHECK r#"<path d="M4.5 10.5l3.5 3.5 7.5-8"/>"#;
         RECOVER r#"<path d="M4.5 8.5h7.25a4 4 0 0 1 0 8H8M7.5 5.25L4.25 8.5l3.25 3.25"/>"#;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    icons! {
+        WARNING r#"<path stroke-width="1.7" d="M8.6 3.6a1.6 1.6 0 0 1 2.8 0l6.5 11.2a1.6 1.6 0 0 1-1.4 2.4h-13a1.6 1.6 0 0 1-1.4-2.4zM10 7.3v4.1"/><path stroke-width="2" d="M10 14h.01"/>"#;
+        PLUS r#"<path d="M3.5 10h13M10 3.5v13"/>"#;
+        FOLDER r#"<path d="M2 5.5a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 8h16"/>"#;
+        CLOUD r#"<path d="M6 15.5a3.75 3.75 0 0 1-.6-7.45 4.75 4.75 0 0 1 9.2.95 3.3 3.3 0 0 1-.35 6.5z"/>"#;
+        LAPTOP r#"<rect x="4" y="4.5" width="12" height="8.5" rx="1.5"/><path d="M2.5 15.5h15"/>"#;
+    }
+    #[cfg(unix)]
+    icons! {
+        DOWNLOAD r#"<circle cx="10" cy="10" r="7"/><path d="M10 6.5v7M7 10.5l3 3 3-3"/>"#;
+        SPARK r#"<path d="M8.5 3.5c.6 4 1.9 5.3 5.9 5.9-4 .6-5.3 1.9-5.9 5.9-.6-4-1.9-5.3-5.9-5.9 4-.6 5.3-1.9 5.9-5.9zM15.5 13v4M13.5 15h4"/>"#;
     }
 }

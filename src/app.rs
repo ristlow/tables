@@ -23,6 +23,8 @@ const UNDO_LIMIT: usize = 200;
 pub enum Popover {
     TextColor,
     Fill,
+    #[cfg(not(target_arch = "wasm32"))]
+    Sync(usize),
     /// The apps whose agents can work in the tables.
     #[cfg(unix)]
     Agents,
@@ -55,6 +57,15 @@ pub enum Hold {
     },
 }
 
+/// Changes in the sidebar since the last edit to a table.
+enum Action {
+    Deleted(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    Moved(String, usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Copied(String),
+}
+
 pub struct App {
     pub docs: Vec<Doc>,
     /// Index into `docs` of the table on screen.
@@ -73,13 +84,14 @@ pub struct App {
     pub over_color: Option<Tint>,
     /// A context menu on platforms without native ones.
     pub menu: Option<PopupMenuRequest>,
+    /// The table whose context menu is open. It needn't be the one on screen.
+    pub menu_table: Option<String>,
     pub swipe: Swipe,
     /// Deleted tables, newest first.
     pub deleted: Vec<Deleted>,
     /// The list shows the deleted tables instead.
     pub showing_deleted: bool,
-    /// Tables deleted since the last edit, which Undo brings back, last one first.
-    undeletes: Vec<String>,
+    actions: Vec<Action>,
     pub clip: Option<Clip>,
     pub hold: Option<Hold>,
     /// Return goes back to the column a run of Tabs began in.
@@ -126,14 +138,6 @@ impl App {
         let deleted = store::load_deleted(&mut prefs, now_ms());
         let fresh = saved.is_none();
         let mut docs = saved.unwrap_or_else(|| samples::all(now_ms()));
-        if docs.is_empty() {
-            docs.push(Doc::new(
-                "first".into(),
-                String::new(),
-                now_ms(),
-                Sheet::default(),
-            ));
-        }
         docs.sort_by_key(|d| std::cmp::Reverse(d.modified));
         let mut app = Self {
             docs,
@@ -148,10 +152,11 @@ impl App {
             more_colors: false,
             over_color: None,
             menu: None,
+            menu_table: None,
             swipe: Swipe::default(),
             deleted,
             showing_deleted: false,
-            undeletes: Vec::new(),
+            actions: Vec::new(),
             clip: None,
             hold: None,
             tab_from: None,
@@ -176,7 +181,9 @@ impl App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         app.load_link();
-        app.show(0);
+        if !app.docs.is_empty() {
+            app.show(app.first_visible().unwrap_or(0));
+        }
         app
     }
 
@@ -186,6 +193,32 @@ impl App {
 
     pub fn doc_mut(&mut self) -> &mut Doc {
         &mut self.docs[self.open]
+    }
+
+    fn visible(&self, _doc: &Doc) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return !self.link.places[self.location(&_doc.id)].hidden;
+        #[cfg(target_arch = "wasm32")]
+        true
+    }
+
+    pub fn has_table(&self) -> bool {
+        self.docs.get(self.open).is_some_and(|d| self.visible(d))
+    }
+
+    fn first_visible(&self) -> Option<usize> {
+        self.docs.iter().position(|d| self.visible(d))
+    }
+
+    /// The open table's location may have just been hidden.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn show_visible(&mut self, tx: &mut Tx) {
+        if !self.has_table()
+            && let Some(i) = self.first_visible()
+        {
+            self.show(i);
+            tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
+        }
     }
 
     pub fn sheet(&self) -> &Sheet {
@@ -241,7 +274,7 @@ impl App {
 
     /// Marks a table edited now, which moves it to the top of the list.
     pub fn touched_at(&mut self, i: usize, tx: &mut Tx) {
-        self.undeletes.clear();
+        self.actions.clear();
         let mut doc = self.docs.remove(i);
         doc.modified = now_ms();
         if !self.unsaved.contains(&doc.id) {
@@ -261,9 +294,24 @@ impl App {
     }
 
     pub fn undo(&mut self, tx: &mut Tx, redo: bool) {
-        if !redo && let Some(id) = self.undeletes.pop() {
+        if !redo && let Some(action) = self.actions.pop() {
             self.showing_deleted = false;
-            self.restore(&id, tx);
+            match action {
+                Action::Deleted(id) => self.restore(&id, tx),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::Moved(id, place) => self.move_doc(&id, place, tx),
+                #[cfg(not(target_arch = "wasm32"))]
+                Action::Copied(id) => {
+                    self.settle(tx);
+                    if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+                        self.remove_doc(i, tx);
+                        self.tables_saved();
+                    }
+                }
+            }
+            return;
+        }
+        if !self.has_table() {
             return;
         }
         let doc = self.doc_mut();
@@ -315,7 +363,7 @@ impl App {
 
     pub fn select_doc(&mut self, id: &str, tx: &mut Tx) {
         self.swipe.close();
-        if self.doc().id == id {
+        if self.docs.get(self.open).is_some_and(|d| d.id == id) {
             return;
         }
         self.settle(tx);
@@ -328,11 +376,49 @@ impl App {
     }
 
     pub fn new_doc(&mut self, title: &str, sheet: Sheet, tx: &mut Tx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.link.places[crate::sync::LOCAL].hidden {
+            use rune::{PopupItem, PopupMenu};
+
+            self.sidebar = true;
+            if self.link.visible().count() > 1 {
+                // With more than one drive, let the person choose where the new table goes.
+                let menu = PopupMenu::new().items(
+                    self.link
+                        .visible()
+                        .map(|(i, _)| PopupItem::new(i.to_string(), self.link.title(i))),
+                );
+                let title = title.to_string();
+                tx.popup_menu(menu, "new", move |s: &mut App, picked, tx| {
+                    if let Some(i) = picked.and_then(|id| id.parse().ok()) {
+                        s.new_in(i, &title, sheet, tx);
+                    }
+                });
+                return;
+            }
+            let Some((i, _)) = self.link.visible().next() else {
+                return;
+            };
+            self.new_in(i, title, sheet, tx);
+            return;
+        }
+        self.new_in(0, title, sheet, tx);
+    }
+
+    pub fn new_in(&mut self, place: usize, title: &str, sheet: Sheet, tx: &mut Tx) {
         self.swipe.close();
         self.settle(tx);
         self.search.clear();
         self.showing_deleted = false;
         self.add_doc(title, sheet);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = self.docs[0].id.clone();
+            self.put_in(&id, place);
+            self.reveal_doc(&id, tx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = place;
         self.show(0);
         self.touched(tx);
         tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
@@ -340,23 +426,70 @@ impl App {
         tx.instant();
     }
 
-    /// Puts a new table at the top of the list, leaving the open one on screen.
-    pub fn add_doc(&mut self, title: &str, sheet: Sheet) {
-        let now = now_ms();
-        let mut id = now;
-        while self.docs.iter().any(|d| d.id == id.to_string()) {
+    pub fn has_id(&self, id: &str) -> bool {
+        self.docs.iter().any(|d| d.id == id) || self.deleted.iter().any(|d| d.doc.id == id)
+    }
+
+    pub fn new_id(&self) -> String {
+        let mut id = now_ms();
+        while self.has_id(&id.to_string()) {
             id += 1;
         }
-        self.docs
-            .insert(0, Doc::new(id.to_string(), title.into(), now, sheet));
-        self.open += 1;
+        id.to_string()
+    }
+
+    /// Puts a new table at the top of the list, leaving the open one on screen.
+    pub fn add_doc(&mut self, title: &str, sheet: Sheet) {
+        let doc = Doc::new(self.new_id(), title.into(), now_ms(), sheet);
+        self.docs.insert(0, doc);
+        if self.docs.len() == 1 {
+            self.show(0);
+        } else {
+            self.open += 1;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn transfer(&mut self, id: &str, to: usize, copy: bool, tx: &mut Tx) {
+        self.settle(tx);
+        let from = self.location(id);
+        if from == to || self.link.places[to].empty {
+            return;
+        }
+        let Some(d) = self.docs.iter().find(|d| d.id == id) else {
+            return;
+        };
+        if copy {
+            let (title, sheet) = (d.title.clone(), d.sheet.clone());
+            self.new_in(to, &title, sheet, tx);
+            self.actions.push(Action::Copied(self.doc().id.clone()));
+        } else {
+            self.move_doc(id, to, tx);
+            self.actions.push(Action::Moved(id.into(), from));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn move_doc(&mut self, id: &str, to: usize, tx: &mut Tx) {
+        if !self.docs.iter().any(|d| d.id == id) {
+            return;
+        }
+        self.select_doc(id, tx);
+        self.put_in(id, to);
+        self.reveal_doc(id, tx);
+        self.tables_saved();
+        tx.instant();
     }
 
     pub fn duplicate_doc(&mut self, id: &str, tx: &mut Tx) {
         self.settle(tx);
         if let Some(d) = self.docs.iter().find(|d| d.id == id) {
             let (title, sheet) = (format!("{} copy", d.title), d.sheet.clone());
-            self.new_doc(&title, sheet, tx);
+            #[cfg(not(target_arch = "wasm32"))]
+            let place = self.location(id);
+            #[cfg(target_arch = "wasm32")]
+            let place = 0;
+            self.new_in(place, &title, sheet, tx);
         }
     }
 
@@ -365,7 +498,7 @@ impl App {
         self.settle(tx);
         if let Some(i) = self.docs.iter().position(|d| d.id == id) {
             self.remove_doc(i, tx);
-            self.undeletes.push(id.into());
+            self.actions.push(Action::Deleted(id.into()));
             #[cfg(not(target_arch = "wasm32"))]
             self.tables_saved();
         }
@@ -377,18 +510,27 @@ impl App {
         let doc = self.docs.remove(i);
         self.deleted.insert(0, Deleted { doc, at: now_ms() });
         store::save_deleted(&mut self.prefs, &self.deleted);
-        if self.docs.is_empty() {
-            self.docs.push(Doc::new(
-                now_ms().to_string(),
-                String::new(),
-                now_ms(),
-                Sheet::default(),
-            ));
-            store::save(&mut self.prefs, &self.docs[0]);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = self.deleted[0].doc.id.clone();
+            self.release(&id);
+            self.save_places();
         }
         store::save_ids(&mut self.prefs, &self.docs);
-        if was_open {
-            self.show(i.min(self.docs.len() - 1));
+        if self.docs.is_empty() {
+            self.open = 0;
+            self.title = TextEdit::new("");
+            self.editing = None;
+            self.hold = None;
+            self.popover = None;
+            tx.blur();
+        } else if was_open {
+            let next = i.min(self.docs.len() - 1);
+            self.show(if self.visible(&self.docs[next]) {
+                next
+            } else {
+                self.first_visible().unwrap_or(next)
+            });
             tx.scroll_to_instant(grid::SCROLLER, 0.0, 0.0);
         } else if i < self.open {
             self.open -= 1;
@@ -402,7 +544,8 @@ impl App {
         };
         self.swipe.close();
         self.settle(tx);
-        self.undeletes.retain(|u| u != id);
+        self.actions
+            .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
         let doc = self.deleted.remove(k).doc;
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
@@ -412,6 +555,8 @@ impl App {
             .position(|d| d.modified < doc.modified)
             .unwrap_or(self.docs.len());
         self.docs.insert(i, doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.reveal_doc(id, tx);
         store::save_ids(&mut self.prefs, &self.docs);
         #[cfg(not(target_arch = "wasm32"))]
         self.tables_saved();
@@ -424,9 +569,16 @@ impl App {
     /// Deletes a deleted table for good.
     pub fn purge(&mut self, id: &str, _: &mut Tx) {
         self.swipe.close();
-        self.undeletes.retain(|u| u != id);
+        self.actions
+            .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
         self.deleted.retain(|d| d.doc.id != id);
         store::remove(&mut self.prefs, id);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let place = self.location(id);
+            self.link.places[place].files.remove(id);
+            self.save_places();
+        }
         store::save_deleted(&mut self.prefs, &self.deleted);
         if self.deleted.is_empty() {
             self.showing_deleted = false;
@@ -454,12 +606,16 @@ impl App {
             // An edit elsewhere outlives deleting it here.
             if self.deleted.iter().any(|d| d.doc.id == id) {
                 self.deleted.retain(|d| d.doc.id != id);
-                self.undeletes.retain(|u| u != id);
+                self.actions
+                    .retain(|a| !matches!(a, Action::Deleted(u) if u == id));
                 store::save_deleted(&mut self.prefs, &self.deleted);
             }
             let doc = Doc::new(id.into(), title, modified, sheet);
             store::save(&mut self.prefs, &doc);
             self.docs.push(doc);
+            if self.docs.len() == 1 {
+                self.show(0);
+            }
             return;
         };
         if i == self.open && !self.is_renaming() {
@@ -480,6 +636,9 @@ impl App {
 
     /// Takes the title field's text as the open table's name.
     pub fn rename(&mut self, tx: &mut Tx) {
+        if !self.has_table() {
+            return;
+        }
         let title = self.title.text.trim().to_string();
         if title != self.doc().title {
             self.doc_mut().title = title;
@@ -488,6 +647,7 @@ impl App {
     }
 
     /// Names the table at `i`, unless the title field holds a name still being typed.
+    #[cfg(unix)]
     pub fn rename_at(&mut self, i: usize, title: &str, tx: &mut Tx) -> Result<(), String> {
         if i == self.open {
             if self.title.text.trim() != self.docs[i].title {
@@ -508,7 +668,7 @@ impl App {
         let docs: Box<dyn Iterator<Item = &Doc>> = if self.showing_deleted {
             Box::new(self.deleted.iter().map(|d| &d.doc))
         } else {
-            Box::new(self.docs.iter())
+            Box::new(self.docs.iter().filter(|d| self.visible(d)))
         };
         docs.filter(move |d| {
             q.is_empty()

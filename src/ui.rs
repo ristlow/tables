@@ -40,15 +40,44 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let hair = if cx.env().scale >= 1.5 { 0.5 } else { 1.0 };
     let lights = cx.titlebar_inset();
 
-    let main = col()
-        .key("main")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(t.bg)
-        .child(toolbar(app, &t, if app.sidebar { 0.0 } else { lights }))
-        .child(formula_bar(app, &t, hair))
-        .child(grid::view(app, &t, &kit, hair));
+    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().fill(t.bg);
+    let inset = if app.sidebar { 0.0 } else { lights };
+    if !app.has_table() {
+        let mut bar = row()
+            .key("empty-bar")
+            .w_full()
+            .h(BAR_H)
+            .pl(inset + 12.0)
+            .items_center()
+            .window_drag();
+        if !app.sidebar {
+            bar = bar.child(
+                icon_button(&t, "show-sidebar", "Show Sidebar", &icons::SIDEBAR, false)
+                    .on_press(command("sidebar")),
+            );
+        }
+        main = main.child(bar).child(
+            col()
+                .key("empty")
+                .grow(1.0)
+                .w_full()
+                .center()
+                .gap(8.0)
+                .pb(BAR_H)
+                .child(text("No Tables").font(font(16.0, 600.0)).color(t.muted))
+                .child(
+                    button(&t, "create-first", "New Table")
+                        .px(10.0)
+                        .child(text("New Table").font(font(13.0, 500.0)).color(t.accent))
+                        .on_press(command("new")),
+                ),
+        );
+    } else {
+        main = main
+            .child(toolbar(app, &t, inset))
+            .child(formula_bar(app, &t, hair))
+            .child(grid::view(app, &t, &kit, hair));
+    }
     let mut root = row()
         .w_full()
         .h_full()
@@ -58,7 +87,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         root = root.child(sidebar(app, &t, &kit, hair, lights));
     }
     root = root.child(main);
-    if let Some(pill) = summary(app, &t) {
+    if app.has_table()
+        && let Some(pill) = summary(app, &t)
+    {
         root = root.child(pill);
     }
     if app.editing.is_some() {
@@ -76,6 +107,8 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         root = root.child(match p {
             #[cfg(unix)]
             Popover::Agents => agents(app, &t, hair),
+            #[cfg(not(target_arch = "wasm32"))]
+            Popover::Sync(i) => sync_panel(app, &t, i),
             Popover::TextColor | Popover::Fill => palette(app, &t, p),
         });
         if app.more_colors && matches!(p, Popover::TextColor | Popover::Fill) {
@@ -182,8 +215,14 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
                 .h_full()
                 .on_edit(|s: &mut App| &mut s.search)
                 .on_submit(|s: &mut App, tx| {
-                    let first = s.listed().next().map(|d| d.id.clone());
-                    if let Some(id) = first {
+                    if s.showing_deleted {
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let first = s.listed().min_by_key(|d| s.location(&d.id));
+                    #[cfg(target_arch = "wasm32")]
+                    let first = s.listed().next();
+                    if let Some(id) = first.map(|d| d.id.clone()) {
                         s.select_doc(&id, tx);
                     }
                 }),
@@ -202,7 +241,6 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
         );
     }
 
-    let open = &app.doc().id;
     let today = today();
     let rows: Vec<El> = if app.showing_deleted {
         let now = now_ms();
@@ -211,9 +249,14 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
             .map(|g| deleted_entry(app, t, &g.doc, store::KEEP_MS - (now - g.at)))
             .collect()
     } else {
-        (app.listed())
-            .map(|d| entry(app, t, d, d.id == *open, today))
-            .collect()
+        #[cfg(not(target_arch = "wasm32"))]
+        let rows = groups(app, t, today);
+        #[cfg(target_arch = "wasm32")]
+        let rows = app
+            .listed()
+            .map(|d| entry(app, t, d, d.id == app.doc().id, today))
+            .collect();
+        rows
     };
     let mut list = col()
         .key("list")
@@ -242,7 +285,23 @@ fn sidebar(app: &App, t: &Theme, kit: &Kit, hair: f32, lights: f32) -> El {
     let mut bottom = row().mx(LIST_PAD).mb(8.0).gap(2.0).items_center();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        bottom = bottom.child(storage(app, t).grow(1.0).min_w(0.0));
+        if app.link.places.len() > 1 {
+            let warning = app.link.places.iter().any(|p| p.hidden && p.warning());
+            let (glyph, ink) = if warning {
+                (&icons::WARNING, t.warning)
+            } else {
+                (&icons::FOLDER, t.muted)
+            };
+            bottom = bottom.child(
+                footer_button(t, "locations", "Locations", glyph, "Locations".into(), ink)
+                    .child(icon(&icons::CHEVRON, 13.0).color(ink))
+                    .help("Show or hide locations in the sidebar")
+                    .on_press(|s: &mut App, tx: &mut Tx| {
+                        open_menu(tx, s.locations_menu(), "locations");
+                    }),
+            );
+        }
+        bottom = bottom.child(el().grow(1.0));
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -360,33 +419,257 @@ fn agents_button(app: &App, t: &Theme) -> Option<El> {
     })
 }
 
-/// Where the tables are kept, and the way to change it.
 #[cfg(not(target_arch = "wasm32"))]
-fn storage(app: &App, t: &Theme) -> El {
-    let place = app.place();
-    let glyph = if app.link.dir.is_some() {
+fn groups(app: &App, t: &Theme, today: f64) -> Vec<El> {
+    let searching = !app.search.text.trim().is_empty();
+    let mut tables = vec![Vec::new(); app.link.places.len()];
+    for d in app.listed() {
+        tables[app.location(&d.id)].push(d);
+    }
+    let mut list = Vec::new();
+    for places in app.link.groups(false) {
+        let i = places[0];
+        let count = places.iter().map(|&j| tables[j].len()).sum();
+        if searching && count == 0 {
+            continue;
+        }
+        let nested = places.len() > 1;
+        if nested {
+            list.push(heading(app, t, &places, count, false));
+            if app.link.places[i].folded && !searching {
+                continue;
+            }
+        }
+        for j in places {
+            if !searching || !tables[j].is_empty() {
+                list.push(group(app, t, today, j, &tables[j], nested));
+            }
+        }
+    }
+    list
+}
+
+/// A drive with one folder shows its tables directly. With more, each folder has a heading.
+#[cfg(not(target_arch = "wasm32"))]
+fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -> El {
+    let i = places[0];
+    let place = &app.link.places[i];
+    let parent = places.len() > 1;
+    let searching = !app.search.text.trim().is_empty();
+    let open = searching || if parent { !place.folded } else { !place.closed };
+    let glyph = if place.dir.is_none() {
+        &icons::LAPTOP
+    } else if !nested && place.root.is_some() {
         &icons::CLOUD
     } else {
-        &icons::LAPTOP
+        &icons::FOLDER
     };
-    let mut line = footer_button(t, "storage", "Where tables are kept", glyph, place, t.muted);
-    if let Some(trouble) = &app.link.trouble {
-        line = line.help(trouble.clone()).child(
-            text(trouble.clone())
-                .font(font(12.0, 400.0))
-                .color(t.danger)
+    let title = if nested {
+        place.folder()
+    } else {
+        place.name.clone()
+    };
+    let key = if parent {
+        format!("drive-{i}")
+    } else {
+        format!("place-{i}")
+    };
+    let over = app.link.over.as_ref() == Some(&key);
+    let ink = if over { t.accent } else { t.muted };
+    let unit = if count == 1 { "table" } else { "tables" };
+    // The disclosure arrow borrows the icon's spot, so the name never moves.
+    let mut mark = el().key(format!("icon-{key}")).size(24.0, 26.0);
+    let symbol = icon(glyph, 16.0).absolute(4.0, 5.0).color(ink);
+    mark = if searching || over {
+        mark.child(symbol)
+    } else {
+        mark.hover_group_pointer()
+            .child(
+                symbol
+                    .group_opacity(1.0, 0.0)
+                    .group_focus_within(key.clone()),
+            )
+            .child(
+                icon(&icons::CHEVRON, 16.0)
+                    .absolute(4.0, 5.0)
+                    .color(ink)
+                    .rotate(if open {
+                        0.0
+                    } else {
+                        -std::f32::consts::FRAC_PI_2
+                    })
+                    .group_opacity(0.0, 1.0)
+                    .group_focus_within(key.clone()),
+            )
+    };
+    let mut name = row()
+        .key(key)
+        .role("button")
+        .label(format!("{title}, {count} {unit}"))
+        .expanded(open)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(27.0)
+        .items_center()
+        .px(4.0)
+        .gap(2.0)
+        .radius(6.0)
+        .child(mark)
+        .child(
+            text(title.clone())
+                .key(format!("name-{i}-{parent}"))
+                .font(font(12.0, if nested { 500.0 } else { 600.0 }))
+                .color(ink)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         );
-    }
-    line.on_press(|s: &mut App, tx: &mut Tx| {
-        tx.popup_menu(s.place_menu(), "storage", |s: &mut App, id, tx| {
-            if let Some(id) = id {
-                s.pick_place(id, tx);
+    if !searching && !over {
+        name = name.hover(t.hover).on_press(move |s: &mut App| {
+            if parent {
+                s.fold_drive(i);
+            } else {
+                s.toggle_place(i);
             }
         });
-    })
+    }
+    let members = places.to_vec();
+    let mut head = row()
+        .w_full()
+        .h(32.0)
+        .gap(2.0)
+        .items_center()
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
+            s.location_menu(&members, nested, at, tx);
+        })
+        .child(name);
+    if over {
+        head = head.radius(8.0).fill(t.accent.alpha(0.12));
+    }
+    let label = format!("New Table in {title}");
+    let (key, count_key) = if parent {
+        (format!("new-drive-{i}"), format!("drive-count-{i}"))
+    } else {
+        (format!("new-in-{i}"), format!("count-{i}"))
+    };
+    let mut add = button(t, &key, &label).hover_group();
+    if parent || place.watching || place.dir.is_none() {
+        add = add.child(
+            text(count.to_string())
+                .key(count_key)
+                .font(font(11.0, 400.0))
+                .color(ink)
+                .px(4.0)
+                .group_opacity(1.0, 0.0),
+        );
+    }
+    let add = add.child(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center()
+            .group_opacity(0.0, 1.0)
+            .child(icon(&icons::PLUS, 16.0).color(ink)),
+    );
+    let add = if over { add.inert() } else { add };
+    let targets = places.to_vec();
+    head = head.child(add.on_press(move |s: &mut App, tx: &mut Tx| {
+        if parent {
+            let menu = s.folder_menu(&targets, None);
+            tx.popup_menu(menu, key.clone(), |s: &mut App, picked, tx| {
+                if let Some(j) = picked.and_then(|id| id.parse().ok()) {
+                    s.new_in(j, "", Default::default(), tx);
+                }
+            });
+        } else {
+            s.new_in(i, "", Default::default(), tx);
+        }
+    }));
+    let warning = places
+        .iter()
+        .copied()
+        .find(|&j| app.link.places[j].warning());
+    if let Some(j) = warning
+        && (!parent || !open)
+    {
+        let label = format!("Sync paused in {}", app.link.title(j));
+        let on = app.popover == Some(Popover::Sync(j));
+        let warning = button(t, &format!("warning-{j}"), &label)
+            .expanded(on)
+            .child(icon(&icons::WARNING, 16.0).color(t.warning))
+            .on_press(move |s: &mut App, tx: &mut Tx| {
+                s.settle(tx);
+                s.popover = Some(Popover::Sync(j));
+            });
+        head = head.child(if over {
+            warning.inert()
+        } else if on {
+            warning.fill(t.warning.alpha(0.13))
+        } else {
+            warning
+        });
+    }
+    if parent {
+        let folders = places.to_vec();
+        head = head
+            .accepts_payload(|_: &App, payload| payload.downcast_ref::<String>().is_some())
+            .on_payload_hover(move |s: &mut App, hover, tx| {
+                s.link.over = hover.over().then(|| format!("drive-{i}"));
+                tx.instant();
+                if hover.over() && s.link.places[i].folded {
+                    s.fold_drive(i);
+                }
+            })
+            .on_payload_drop_as(move |s: &mut App, id: &String, _, tx| {
+                let id = id.clone();
+                let copy = tx.mods().alt;
+                let menu = s.folder_menu(&folders, Some(&id));
+                tx.popup_menu(
+                    menu,
+                    format!("drive-{i}"),
+                    move |s: &mut App, picked, tx| {
+                        if let Some(j) = picked.and_then(|id| id.parse().ok()) {
+                            s.transfer(&id, j, copy, tx);
+                        }
+                    },
+                );
+            });
+    }
+    head
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn group(app: &App, t: &Theme, today: f64, i: usize, docs: &[&Doc], nested: bool) -> El {
+    let place = &app.link.places[i];
+    let open = !app.search.text.trim().is_empty() || !place.closed;
+    let head = heading(app, t, &[i], docs.len(), nested);
+    let mut group = col()
+        .key(format!("group-{i}"))
+        .w_full()
+        .gap(2.0)
+        .radius(8.0)
+        .child(head);
+    if !place.empty {
+        group = group
+            .accepts_payload(move |s: &App, payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .is_some_and(|id| s.location(id) != i)
+            })
+            .on_payload_hover(move |s: &mut App, hover, tx| {
+                s.link.over = hover.over().then(|| format!("place-{i}"));
+                tx.instant();
+            })
+            .on_payload_drop_as(move |s: &mut App, id: &String, _, tx| {
+                s.transfer(id, i, tx.mods().alt, tx);
+            });
+    }
+    if !open {
+        return group;
+    }
+    group.children(
+        docs.iter()
+            .map(|d| entry(app, t, d, d.id == app.doc().id, today)),
+    )
 }
 
 /// The fill of the open table's row in the list.
@@ -418,18 +701,35 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
                 s.swipe.close();
             } else {
                 s.select_doc(&id, tx);
+                tx.focus(format!("table-{id}"), false);
             }
         })
-        .on_secondary_press(move |_: &mut App, at: PointerPress, tx: &mut Tx| {
+        .on_secondary_press(move |s: &mut App, at: PointerPress, tx: &mut Tx| {
             let id = menu_id.clone();
+            s.menu_table = Some(id.clone());
             let menu = PopupMenu::new()
-                .item(PopupItem::new("duplicate", "Duplicate"))
-                .separator()
-                .item(PopupItem::new("delete", "Delete").destructive(true));
-            tx.popup_menu(menu, at, move |s: &mut App, picked, tx| match picked {
-                Some("duplicate") => s.duplicate_doc(&id, tx),
-                Some("delete") => s.delete_doc(&id, tx),
-                _ => {}
+                .item(PopupItem::new("new", "New Table"))
+                .item(PopupItem::new("duplicate", "Duplicate Table"))
+                .separator();
+            #[cfg(not(target_arch = "wasm32"))]
+            let menu = s.transfer_menu(&id, menu);
+            let menu = menu.item(PopupItem::new("delete", "Delete").destructive(true));
+            tx.popup_menu(menu, at, move |s: &mut App, picked, tx| {
+                s.menu_table = None;
+                match picked {
+                    Some("new") => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let place = s.location(&id);
+                        #[cfg(target_arch = "wasm32")]
+                        let place = 0;
+                        s.new_in(place, "", Default::default(), tx);
+                    }
+                    Some("duplicate") => s.duplicate_doc(&id, tx),
+                    Some("delete") => s.delete_doc(&id, tx),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(action) => s.transfer_pick(&id, action, tx),
+                    _ => {}
+                }
             });
         })
         .child(text(title).font(font(13.0, 600.0)).color(t.text).truncate())
@@ -450,8 +750,21 @@ fn entry(app: &App, t: &Theme, d: &Doc, open: bool, today: f64) -> El {
                         .grow(1.0),
                 ),
         );
+    #[cfg(not(target_arch = "wasm32"))]
+    let e = e
+        .drag_payload(d.id.clone())
+        .drag_preview_label(title.to_string())
+        .on_payload_drag_end(|s: &mut App, _, _| s.link.over = None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let dropping = app.link.over.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let dropping = false;
     let e = if open {
         e.fill(selected_fill(t))
+    } else if app.menu_table.as_ref() == Some(&d.id) {
+        e.border(1.5, t.accent)
+    } else if dropping {
+        e
     } else {
         e.hover(t.hover)
     };
@@ -526,7 +839,10 @@ fn deleted_entry(app: &App, t: &Theme, d: &Doc, left_ms: i64) -> El {
     } else {
         format!("{days} days left")
     };
+    #[cfg(target_arch = "wasm32")]
     let preview = preview(app, d, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let preview = app.link.title(app.location(&d.id));
     let (id, menu_id, key) = (d.id.clone(), d.id.clone(), format!("table-{}", d.id));
     let e = col()
         .key(key.clone())
@@ -1132,6 +1448,80 @@ fn assist(app: &App, t: &Theme) -> Option<El> {
             .instant_changes()
             .child(col().w(340.0).padding(5.0).children(rows)),
     )
+}
+
+/// A warning in a location's heading explains itself without pushing the tables down.
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_panel(app: &App, t: &Theme, i: usize) -> El {
+    let place = &app.link.places[i];
+    let tables = app.docs.iter().filter_map(|d| place.files.get(&d.id));
+    let count = tables
+        .clone()
+        .filter(|name| place.synced.contains_key(*name))
+        .count();
+    let added = tables.count() > count;
+    let (copies, restore) = if count == 1 {
+        ("the local copy", "Restore Table")
+    } else {
+        ("the local copies", "Restore Tables")
+    };
+    let detail = match &place.trouble {
+        Some(why) => format!("{why}. Tables will try again automatically."),
+        None if added => format!(
+            "The folder in {} is empty. New tables will sync either way. Deleted tables can be recovered for 30 days.",
+            app.link.title(i)
+        ),
+        None => format!(
+            "The folder in {} is empty. If you keep it empty, {copies} will move to Recently Deleted for 30 days.",
+            app.link.title(i)
+        ),
+    };
+    let mut content = col()
+        .w(294.0)
+        .padding(14.0)
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(icon(&icons::WARNING, 17.0).color(t.warning))
+                .child(text("Sync paused").font(font(13.0, 600.0)).color(t.text)),
+        )
+        .child(text(detail).font(font(12.0, 400.0)).color(t.muted).wrap());
+    if place.empty && place.trouble.is_none() {
+        let choice = |label: &str, restore| {
+            button(t, &format!("resolve-{i}-{restore}"), label)
+                .grow(1.0)
+                .fill(if restore { t.accent } else { t.field })
+                .child(
+                    text(label.to_string())
+                        .font(font(12.0, 500.0))
+                        .color(if restore { t.on_accent } else { t.text }),
+                )
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.popover = None;
+                    s.resolve_empty(i, restore, tx);
+                })
+        };
+        content = content.child(
+            row()
+                .w_full()
+                .mt(4.0)
+                .gap(8.0)
+                .child(choice(
+                    if added { "Keep Deleted" } else { "Keep Empty" },
+                    false,
+                ))
+                .child(choice(restore, true)),
+        );
+    }
+    panel(t)
+        .key("sync-panel")
+        .role("dialog")
+        .label("Sync paused")
+        .anchored(format!("warning-{i}"), Side::Right, Align::Center, 6.0)
+        .on_escape(|s: &mut App, _| s.popover = None)
+        .child(content)
 }
 
 /// The apps that can be given Tables' tools, each with a button to do it.

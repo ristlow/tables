@@ -92,6 +92,10 @@ pub fn band(app: &App) -> Band {
 }
 
 fn band_covers(app: &App) -> bool {
+    // A final layout notification can arrive after the last table has closed.
+    if !app.has_table() {
+        return true;
+    }
     let (v, b) = (visible(app), app.band);
     b.cols.0 <= v.cols.0 && v.cols.1 <= b.cols.1 && b.rows.0 <= v.rows.0 && v.rows.1 <= b.rows.1
 }
