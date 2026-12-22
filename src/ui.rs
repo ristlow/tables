@@ -576,7 +576,7 @@ fn heading(app: &App, t: &Theme, places: &[usize], count: usize, nested: bool) -
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .group_opacity(0.0, 1.0)
-            .child(icon(&icons::PLUS, 16.0).color(ink)),
+            .child(icon(&icons::PLUS, 17.0).color(ink)),
     );
     let add = if app.link.dragging { add.inert() } else { add };
     let targets = places.to_vec();

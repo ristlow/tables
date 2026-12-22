@@ -238,7 +238,7 @@ pub mod icons {
     #[cfg(not(target_arch = "wasm32"))]
     icons! {
         WARNING r#"<path stroke-width="1.7" d="M8.6 3.6a1.6 1.6 0 0 1 2.8 0l6.5 11.2a1.6 1.6 0 0 1-1.4 2.4h-13a1.6 1.6 0 0 1-1.4-2.4zM10 7.3v4.1"/><path stroke-width="2" d="M10 14h.01"/>"#;
-        PLUS r#"<path d="M3.5 10h13M10 3.5v13"/>"#;
+        PLUS r#"<path stroke-width="1.7" d="M3.5 10h13M10 3.5v13"/>"#;
         FOLDER r#"<path d="M2 5.5a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 8h16"/>"#;
         CLOUD r#"<path d="M6 15.5a3.75 3.75 0 0 1-.6-7.45 4.75 4.75 0 0 1 9.2.95 3.3 3.3 0 0 1-.35 6.5z"/>"#;
         LAPTOP r#"<rect x="4" y="4.5" width="12" height="8.5" rx="1.5"/><path d="M2.5 15.5h15"/>"#;
