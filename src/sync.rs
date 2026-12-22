@@ -192,8 +192,8 @@ impl Default for Link {
 
 enum Msg {
     Saved(Vec<Snapshot>),
-    /// The open table was busy. Wait for a save or the next check before trying it again.
-    Wait(Vec<Snapshot>),
+    /// The window has applied the worker's last batch. Wait a bit if a table was busy.
+    Applied(Vec<Snapshot>, bool),
     Choose(usize, PathBuf, PathBuf),
     Flush(Sender<()>),
 }
@@ -703,8 +703,9 @@ pub fn start(app: AppHandle<App>) {
 fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
     let mut snapshots = Vec::new();
     let mut syncers = BTreeMap::<PathBuf, Syncer>::new();
+    let mut applying = false;
     loop {
-        let first = if snapshots.is_empty() {
+        let first = if applying || snapshots.is_empty() {
             inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             let again = syncers.values().any(|s| s.again);
@@ -723,9 +724,10 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
                     snapshots = new;
                     wait = false;
                 }
-                Msg::Wait(new) => {
+                Msg::Applied(new, deferred) => {
                     snapshots = new;
-                    wait = true;
+                    applying = false;
+                    wait = deferred;
                 }
                 Msg::Choose(i, root, picked) => {
                     let result = chosen(&root, &picked);
@@ -746,11 +748,17 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
             }
             next = inbox.try_recv().ok();
         }
-        if wait && flushed.is_empty() {
+        // A save already in flight doesn't know about the files we just wrote. Comparing it
+        // now could take our own new file for an edit elsewhere and undo a quick deletion.
+        if (applying || wait) && flushed.is_empty() {
             continue;
         }
         let mut changes = Vec::new();
-        for snap in &snapshots {
+        for snap in &mut snapshots {
+            if applying && let Some(syncer) = syncers.get(&snap.dir) {
+                // At quit the window waits for us, so use the worker's latest comparison.
+                snap.synced.clone_from(&syncer.synced);
+            }
             let syncer = syncers.entry(snap.dir.clone()).or_default();
             if let Some(work) = syncer.round(snap, !flushed.is_empty()) {
                 changes.push(work);
@@ -762,7 +770,7 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
                 done.send(()).ok();
             }
         } else if !changes.is_empty() {
-            // The app sends its new snapshots once it has applied the whole batch.
+            applying = true;
             snapshots.clear();
             app.update(move |app, tx| app.absorb(changes, tx));
         }
@@ -1106,10 +1114,8 @@ impl App {
         }
         self.finish_moves(&saved);
         self.save_places();
-        if deferred && let Some(worker) = &self.link.worker {
-            worker.send(Msg::Wait(self.snapshots())).ok();
-        } else {
-            self.tables_saved();
+        if let Some(worker) = &self.link.worker {
+            worker.send(Msg::Applied(self.snapshots(), deferred)).ok();
         }
         tx.instant();
     }
@@ -1353,6 +1359,36 @@ mod tests {
             assert_eq!(mac.cell(&copy.unwrap().id), "b's");
             assert_eq!(mac.app.docs.len(), 5);
         }
+    }
+
+    #[test]
+    fn a_deletion_queued_during_the_first_write_survives_quitting() {
+        let shared = Shared::new("delete-during-write");
+        let mut mac = Mac::new();
+        let i = mac.join(&shared.0);
+        mac.app.put_in("trip", i);
+        let first = mac.app.snapshots();
+        mac.delete("trip");
+        let deleted = mac.app.snapshots();
+
+        // Keep the worker's first update queued in the window until after the second save.
+        let app = crate::build(|| App::with(Prefs::memory()));
+        let handle = app.handle();
+        let (send, inbox) = channel();
+        let worker = std::thread::spawn(move || work(&handle, &inbox));
+        send.send(Msg::Saved(first)).unwrap();
+        let start = std::time::Instant::now();
+        while !file(&shared.0, "trip").exists() {
+            assert!(start.elapsed() < FLUSH);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        send.send(Msg::Saved(deleted)).unwrap();
+        let (done, wait) = channel();
+        send.send(Msg::Flush(done)).unwrap();
+        wait.recv_timeout(FLUSH).unwrap();
+        drop(send);
+        worker.join().unwrap();
+        assert!(shared.files().is_empty());
     }
 
     #[test]
