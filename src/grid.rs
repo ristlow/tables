@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, ColorSpan, Cursor, Drag, El, Key, Phase, PointerPress, Spring, Tx, col, el, icon,
-    text, text_input,
+    Align, Color, ColorSpan, Cursor, Drag, El, Key, Phase, PointerPress, Shape, Spring, Tx, canvas,
+    col, el, icon, text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -645,6 +645,7 @@ struct CellText {
     error: bool,
     /// A picker reserves the end of the cell for a chevron or a warning.
     picker: Option<bool>,
+    spark: Option<Vec<f64>>,
     x: f32,
     w: f32,
 }
@@ -662,7 +663,15 @@ impl CellText {
             Value::Bool(_) | Value::Err(_) => HAlign::Center,
             _ => HAlign::Left,
         });
-        let need = text_width(&shown, style.bold);
+        let spark = match value {
+            Value::Spark(ns) => Some(ns.to_vec()),
+            _ => None,
+        };
+        let need = if spark.is_some() {
+            0.0
+        } else {
+            text_width(&shown, style.bold)
+        };
         let room = w - PAD - if picker.is_some() { PICKER_W } else { PAD };
         let (mut x, mut w) = (x, w);
         if let Value::Num(n) = value {
@@ -705,6 +714,7 @@ impl CellText {
             align,
             error: matches!(value, Value::Err(_)),
             picker,
+            spark,
             x,
             w,
         }
@@ -718,6 +728,7 @@ impl CellText {
             align,
             error,
             picker,
+            spark: series,
             x,
             w,
         } = self;
@@ -726,6 +737,19 @@ impl CellText {
             (_, Some(tint)) => t.ink(tint),
             _ => t.text_on(style.fill),
         };
+        if let Some(ns) = series {
+            let ink = if style.color.is_none() && style.fill.is_none() {
+                t.accent
+            } else {
+                ink
+            };
+            return canvas(spark(&ns, w, ink))
+                .key(p.to_string())
+                .label(shown)
+                .absolute(x, y)
+                .size(w, ROW_H)
+                .inert();
+        }
         let empty = picker.is_some() && shown.is_empty();
         let muted = if style.fill.is_some() {
             t.text_on(style.fill).alpha(0.65)
@@ -762,6 +786,23 @@ impl CellText {
             e.absolute(x, y).size(w, ROW_H).px(PAD).inert()
         }
     }
+}
+
+/// A line through `ns` across a cell `w` wide, flat when there is only one.
+fn spark(ns: &[f64], w: f32, ink: Color) -> Shape {
+    const MARGIN: f32 = 6.0;
+    let (left, right) = (PAD, (w - PAD).max(PAD));
+    let step = (right - left) / (ns.len().max(2) - 1) as f32;
+    let mut points: Vec<[f32; 2]> = (value::heights(ns).into_iter().enumerate())
+        .map(|(i, h)| {
+            let y = MARGIN + (ROW_H - 2.0 * MARGIN) * (1.0 - h as f32);
+            [left + step * i as f32, y]
+        })
+        .collect();
+    if let [[_, y]] = points[..] {
+        points.push([right, y]);
+    }
+    Shape::new().stroke(points, 1.5, ink)
 }
 
 /// A number too wide for its column, with fewer decimals until it fits, or `###`.

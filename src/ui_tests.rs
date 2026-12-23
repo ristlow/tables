@@ -1812,7 +1812,7 @@ mod agent {
             .agent(
                 "create_table",
                 json!({
-                    "title": "Off screen", "rows": [["Outside", "=2*3", "also outside"]]
+                    "title": "Off screen", "rows": [["Outside", "=SPARK(1,4,2)", "also outside"]]
                 }),
             )
             .unwrap();

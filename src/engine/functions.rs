@@ -111,6 +111,7 @@ pub const FUNCTIONS: &[Function] = functions! {
     "SIGN" "number" "1, 0 or −1";
     "SIN" "angle" "Sine of an angle in radians";
     "SMALL" "range, n" "The nth smallest number";
+    "SPARK" "range, …" "Draws the numbers as a small line";
     "SQRT" "number" "Square root";
     "STDEV" "range, …" "Standard deviation of a sample";
     "SUBSTITUTE" "text, search, replacement" "Replaces text";
@@ -458,6 +459,23 @@ fn variance(ns: &[f64]) -> Res<f64> {
     Ok(ns.iter().map(|n| (n - m) * (n - m)).sum::<f64>() / (ns.len() - 1) as f64)
 }
 
+/// Few enough numbers to draw in a cell, keeping the highs and lows of long runs.
+fn thin(ns: Vec<f64>) -> Vec<f64> {
+    const PARTS: usize = 100;
+    if ns.len() <= 2 * PARTS {
+        return ns;
+    }
+    let mut out = Vec::with_capacity(2 * PARTS + 1);
+    for part in ns.chunks(ns.len().div_ceil(PARTS)) {
+        let at = |i: &usize, j: &usize| part[*i].total_cmp(&part[*j]);
+        let lo = (0..part.len()).min_by(at).unwrap_or(0);
+        let hi = (0..part.len()).max_by(at).unwrap_or(0);
+        out.extend([part[lo.min(hi)], part[lo.max(hi)]]);
+    }
+    out.push(ns[ns.len() - 1]);
+    out
+}
+
 fn sorted(mut ns: Vec<f64>) -> Vec<f64> {
     ns.sort_by(f64::total_cmp);
     ns
@@ -554,6 +572,7 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
             }
             best.map(|b| Value::Num(b.0)).ok_or(ErrorKind::NA)
         }
+        "SPARK" => Ok(Value::Spark(thin(a.nums(0)?).into())),
         "VAR" => num(variance(&a.nums(0)?)?),
         "STDEV" => num(variance(&a.nums(0)?)?.sqrt()),
         "LARGE" | "SMALL" => {

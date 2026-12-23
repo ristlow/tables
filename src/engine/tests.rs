@@ -65,6 +65,34 @@ fn check(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn spark_keeps_the_numbers_and_reads_as_blocks_in_text() {
+    // Text and blanks in the range are left out, and errors come through.
+    check(&[
+        ("=SPARK(B1:B5)", "▁█▅"),
+        ("=SPARK(A1:A5)", ""),
+        ("=SPARK(2,2)", "▅▅"),
+        ("=SPARK(B2:C2,1/0)", "#DIV/0!"),
+        ("=SPARK(B2:B4)+1", "#VALUE!"),
+        ("=IF(B2>1,SPARK(C2:C4),0)", "▆█▁"),
+    ]);
+    // A long run is thinned without losing its one spike or where it ends.
+    let mut s = sheet(&[("B1", "=SPARK(A:A)")]);
+    for r in 0..5000 {
+        let n = match r {
+            2503 => "90",
+            4999 => "45",
+            _ => "0",
+        };
+        s.enter(Pos::new(0, r), n);
+    }
+    let Value::Spark(ns) = calc(&s).value(pos("B1")) else {
+        panic!("not a line");
+    };
+    assert!(ns.len() < 250 && ns.contains(&90.0), "{}", ns.len());
+    assert_eq!(ns.last(), Some(&45.0));
+}
+
+#[test]
 fn operators_follow_spreadsheet_precedence() {
     check(&[
         ("=1+2*3", "7"),

@@ -42,7 +42,8 @@ pub fn instructions() -> String {
          create_table, call open_table, so the person watches it take shape. The title already \
          shows above the cells, so leave it out of them. After an edit, check new_errors for \
          formula errors that appeared or changed. Check missing_choices for values no longer in \
-         their SELECT lists. They still count in formulas. There are no charts, merged cells, \
+         their SELECT lists. They still count in formulas. =SPARK(B2:M2) draws a small trend line \
+         inside its cell. There are no merged cells \
          or formulas that read other tables. Functions: {}.",
         names.join(", ")
     )
