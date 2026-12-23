@@ -534,7 +534,7 @@ impl App {
             }
             dst
         };
-        if let Err((p, _)) = picks.apply(&mut sheet, now_serial()) {
+        if let Err((p, ..)) = picks.apply(&mut sheet, now_serial()) {
             self.open_picker(p, "", tx);
             return;
         }

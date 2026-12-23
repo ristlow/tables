@@ -1,6 +1,7 @@
 //! What a local agent can do to the tables in visible locations.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rune::{LocalTime, Tx};
@@ -134,8 +135,9 @@ pub fn tools() -> Vec<Json> {
             "read_table",
             "Read a table's cells. `rows` holds what each cell shows. `inputs` holds what was \
              entered, such as the formula, for cells where that differs. Reading one SELECT cell \
-             returns `options`. Ranges include `options_by_cell`. Check `missing_choices` for \
-             outdated values. If `option_counts` lists a shortened dropdown, read its cell alone.",
+             returns `options`. In `options_by_cell`, adjacent dropdowns with the same options \
+             share a range key such as B2:B5. Check `missing_choices` for outdated values. If \
+             `option_counts` lists a shortened range, read one cell from it.",
             true,
             &["table"],
             json!({
@@ -632,39 +634,60 @@ fn read(app: &App, a: Read) -> Reply {
     }))
 }
 
-/// Only include the dropdowns on this page. Bound the total number of labels so
-/// a filled-down list can't multiply a large range by itself.
+/// Group matching dropdowns on this page before counting their labels against the read limit.
 fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
-    let mut options_left = READ_LIMIT as usize;
+    let mut lists = BTreeMap::new();
     for p in r.iter() {
         let Some(list) = calc.choices(p) else {
             continue;
         };
-        let key = p.to_string();
-        let n = list.items.len().min(options_left);
+        lists.insert(p, &list.items);
+        if list.missing {
+            out["missing_choices"][p.to_string()] = json!(calc.display(sheet, p));
+            if r.is_single() {
+                out["missing_choice"] = json!(true);
+            }
+        }
+    }
+
+    let mut options_left = READ_LIMIT as usize;
+    while let Some((p, items)) = lists.pop_first() {
+        // Extend down the column, then across only where the whole column matches.
+        let same = |q| {
+            lists
+                .get(&q)
+                .is_some_and(|&other| Rc::ptr_eq(items, other) || items == other)
+        };
+        let mut group = Rect::cell(p);
+        while same(Pos::new(p.col, group.max.row + 1)) {
+            group.max.row += 1;
+        }
+        while (p.row..=group.max.row).all(|row| same(Pos::new(group.max.col + 1, row))) {
+            group.max.col += 1;
+        }
+        for q in group.iter() {
+            lists.remove(&q);
+        }
+
+        let n = items.len().min(options_left);
         options_left -= n;
         let options = json!(
-            list.items[..n]
+            items[..n]
                 .iter()
                 .map(|item| item.label())
                 .collect::<Vec<_>>()
         );
         if r.is_single() {
             out["options"] = options;
-            if n < list.items.len() {
-                out["option_count"] = json!(list.items.len());
-            }
-            if list.missing {
-                out["missing_choice"] = json!(true);
+            if n < items.len() {
+                out["option_count"] = json!(items.len());
             }
         } else {
+            let key = group.to_string();
             out["options_by_cell"][&key] = options;
-            if n < list.items.len() {
-                out["option_counts"][&key] = json!(list.items.len());
+            if n < items.len() {
+                out["option_counts"][&key] = json!(items.len());
             }
-        }
-        if list.missing {
-            out["missing_choices"][&key] = json!(calc.display(sheet, p));
         }
     }
 }
@@ -712,9 +735,30 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
             }
         }
     }
-    picks.apply(sheet, now_serial()).map_err(|(p, input)| {
-        format!("{input:?} isn’t an option for {p}. Read {p} to see its options.")
-    })
+    picks
+        .apply(sheet, now_serial())
+        .map_err(|(p, input, list)| {
+            let problem = format!("{input:?} isn’t an option for {p}.");
+            let Some(list) = list else {
+                return format!("{problem} The formula couldn’t produce a list.");
+            };
+            let count = list.items.len();
+            if count == 0 {
+                return format!("{problem} The list is empty.");
+            }
+            let labels = list
+                .items
+                .iter()
+                .take(REPORT_LIMIT)
+                .map(|item| format!("{:?}", item.label()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if count > REPORT_LIMIT {
+                format!("{problem} The first {REPORT_LIMIT} of {count} options are {labels}.")
+            } else {
+                format!("{problem} Choose from {labels}.")
+            }
+        })
 }
 
 fn literal(value: &Json, p: Pos) -> Result<String, String> {

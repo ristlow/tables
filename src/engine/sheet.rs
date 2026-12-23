@@ -694,7 +694,7 @@ impl Picks {
         true
     }
 
-    pub fn apply(self, sheet: &mut Sheet, now: f64) -> Result<(), (Pos, String)> {
+    pub fn apply(self, sheet: &mut Sheet, now: f64) -> Result<(), (Pos, String, Option<Choices>)> {
         if self.0.is_empty() {
             return Ok(());
         }
@@ -702,7 +702,8 @@ impl Picks {
         calc.run_with(sheet, now, &self);
         for (p, input) in self.0 {
             let Some(item) = calc.choices(p).and_then(Choices::picked) else {
-                return Err((p, input));
+                // The rejected edit may be the only place this list exists.
+                return Err((p, input, calc.choices.remove(&p)));
             };
             sheet.choose(p, Some(item));
         }

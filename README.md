@@ -46,9 +46,9 @@ Choose **Tables → Connect to AI…** to connect or disconnect Claude or ChatGP
 
 `list_tables` includes visible locations, even empty ones, and each table’s last edit time. Pass a location’s ID as `location_id` to `create_table` to choose where to save. Like New Table, it defaults to On This Mac or, if hidden, the only location shown. If several remain, choose one first.
 
-Use `read_table` on one dropdown cell to see its `options`, or read a range for `options_by_cell`. A read includes up to 5,000 option labels. If any lists are shortened, `option_count` or `option_counts` gives their full sizes. Reads and edits flag outdated choices in `missing_choices`, keyed by cell. An edit reports up to 100 across the table and includes `missing_choice_count` if there are more.
+Use `read_table` on one dropdown cell to see its `options`, or read a range for `options_by_cell`. Adjacent dropdowns with the same options share a key such as `B2:B5`. A read includes up to 5,000 option labels, counting each group once. If any lists are shortened, `option_count` or `option_counts` gives their full sizes. Reads and edits flag outdated choices in `missing_choices`, keyed by cell. An edit reports up to 100 across the table and includes `missing_choice_count` if there are more.
 
-In the `rows` passed to `create_table` or `write_cells`, use `{"formula":"=SELECT($A$2:$A$6)","choice":"Todo"}` to create a dropdown with an initial choice. To change it later, write the option itself or an empty string to clear the choice. An invalid choice leaves the entire edit unapplied.
+In the `rows` passed to `create_table` or `write_cells`, use `{"formula":"=SELECT($A$2:$A$6)","choice":"Todo"}` to create a dropdown with an initial choice. To change it later, write the option itself or an empty string to clear the choice. An invalid choice leaves the entire edit unapplied. The error lists up to 100 options, including ones supplied in that edit.
 
 `format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. If a style is invalid, the error points to the field, such as `formats[1].fill` for the second entry, and nothing changes. Command-Z undoes the batch in one step.
 

@@ -913,10 +913,7 @@ mod agent {
             .agent("read_table", json!({"table":id,"range":"B2:C3"}))
             .unwrap();
         assert_eq!(read["rows"], json!([["Ann", ""], ["Bo", "2"]]));
-        assert_eq!(
-            read["options_by_cell"],
-            json!({"B2":["Bob","Ann"], "B3":["Bob","Ann"]})
-        );
+        assert_eq!(read["options_by_cell"], json!({"B2:B3":["Bob","Ann"]}));
         assert_eq!(read["missing_choices"], json!({"B3":"Bo"}));
         let bad = w
             .agent(
@@ -996,6 +993,78 @@ mod agent {
     }
 
     #[test]
+    fn select_reports_the_options_from_the_rejected_edit() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let bad = w
+            .agent(
+                "write_cells",
+                json!({
+                    "table": id, "start": "A6", "rows": [
+                        ["Todo", {"formula":"=SELECT(A6:A10)", "choice":"Later"}],
+                        ["In Progress"], [""], ["Done"], ["Todo"]
+                    ]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            bad,
+            r#""Later" isn’t an option for B6. Choose from "Todo", "In Progress", "Done"."#
+        );
+        assert_eq!(w.input("A6"), "");
+        assert_eq!(w.input("B6"), "");
+
+        let bad = w
+            .agent(
+                "create_table",
+                json!({
+                    "title": "Empty list", "rows": [[{"formula":"=SELECT(B1:B5)", "choice":"Todo"}]]
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad, r#""Todo" isn’t an option for A1. The list is empty."#);
+    }
+
+    #[test]
+    fn select_groups_only_adjacent_lists_with_the_same_order_and_format() {
+        let mut w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        let status = r#"=SELECT("Todo","Done")"#;
+        let reversed = r#"=SELECT("Done","Todo")"#;
+        w.agent(
+            "write_cells",
+            json!({
+                "table":id, "start":"A1", "rows":[
+                    ["50%", status, status, "=SELECT(A1)"],
+                    [0.5, status, status, "=SELECT(A2)"],
+                    [null, null, reversed],
+                    [null, status, status],
+                ]
+            }),
+        )
+        .unwrap();
+        let read = w
+            .agent("read_table", json!({"table":id,"range":"B1:D4"}))
+            .unwrap();
+        assert_eq!(
+            read["options_by_cell"],
+            json!({
+                "B1:C2":["Todo","Done"], "C3":["Done","Todo"], "B4:C4":["Todo","Done"],
+                "D1":["50%"], "D2":["0.5"]
+            })
+        );
+        let part = w
+            .agent("read_table", json!({"table":id,"range":"C2:C4"}))
+            .unwrap();
+        assert_eq!(
+            part["options_by_cell"],
+            json!({
+                "C2":["Todo","Done"], "C3":["Done","Todo"], "C4":["Todo","Done"]
+            })
+        );
+    }
+
+    #[test]
     fn select_bounds_long_option_lists_without_hiding_outdated_picks() {
         let mut w = Window::blank();
         let id = w.rt.state.doc().id.clone();
@@ -1006,7 +1075,13 @@ mod agent {
                 }
             })
         });
-        let rows = vec![json!([{"formula":"=SELECT($A$1:$A$50)","choice":0}]); 102];
+        // 100 different lists use up the label budget. The last two cells share a list.
+        let rows: Vec<_> = (0..102)
+            .map(|i| {
+                let formula = format!("=SELECT($A$1:$A$49,{})", 100 + i.min(100));
+                json!([{"formula":formula,"choice":0}])
+            })
+            .collect();
         w.agent(
             "write_cells",
             json!({"table":id, "start":"B1", "rows":rows}),
@@ -1027,7 +1102,7 @@ mod agent {
             read["options_by_cell"]["B100"].as_array().unwrap().len(),
             50
         );
-        assert_eq!(read["option_counts"], json!({"B101":50,"B102":50}));
+        assert_eq!(read["option_counts"], json!({"B101:B102":50}));
         assert_eq!(read["missing_choices"]["B102"], "0");
         let last = w
             .agent("read_table", json!({"table":id,"range":"B102"}))
@@ -1054,7 +1129,10 @@ mod agent {
         let err = w
             .agent("write_cells", write("A1", json!([["Blue", "Pink"]])))
             .unwrap_err();
-        assert!(err.contains("B1"));
+        assert_eq!(
+            err,
+            r#""Pink" isn’t an option for B1. Choose from "Blue", "Green"."#
+        );
         assert_eq!(w.input("A1"), "Red");
         w.agent("write_cells", write("A1", json!([["Blue", "Blue"]])))
             .unwrap();
