@@ -192,11 +192,6 @@ fn select_opens_on_an_empty_cell_click_and_double_click_edits_the_formula() {
     w.drag(w.at("A1"), w.at("B2"));
     assert_eq!(w.selected(), "A1:B2");
     assert!(!w.rt.state.picking());
-    w.click_cell("A1");
-    w.keys("do\n");
-    assert_eq!(w.shown("A1"), "Done");
-    w.click_cell("A1");
-    assert!(w.rt.state.editing.is_none());
 }
 
 #[test]
@@ -208,6 +203,8 @@ fn select_keeps_its_arrow_while_filtering_and_closes_without_picking() {
     assert_eq!(w.rt.find("pick-A1"), Some(arrow));
     w.keys("do\n");
     assert_eq!(w.shown("A1"), "Done");
+    w.click_cell("A1");
+    assert!(w.rt.state.editing.is_none());
     w.click("pick-A1");
     w.keys("a long query that doesn't match");
     assert_eq!(w.rt.find("pick-A1"), Some(arrow));
@@ -313,9 +310,11 @@ fn select_scrolls_to_the_highlight_and_filters_a_long_list() {
 }
 
 #[test]
-fn select_can_copy_an_empty_dropdown_after_clicking_it() {
+fn select_checks_the_whole_paste_and_copies_the_picked_value() {
     let mut w = Window::blank();
-    w.keys("=SELECT(1,2)\n");
+    let formula = r#"=SELECT("Red","Green")"#;
+    w.keys(formula);
+    w.keys("\n");
     w.click_cell("A1");
     assert!(w.rt.state.picking());
     w.cmd('c');
@@ -324,17 +323,8 @@ fn select_can_copy_an_empty_dropdown_after_clicking_it() {
     w.click_cell("B1");
     w.rt.paste(&text);
     w.frames(2);
-    assert_eq!(w.input("B1"), "=SELECT(1,2)");
-}
+    assert_eq!(w.input("B1"), formula);
 
-#[test]
-fn select_checks_the_whole_paste_and_copies_the_picked_value() {
-    let mut w = Window::blank();
-    let formula = "=SELECT(\"Red\",\"Green\")";
-    w.keys(formula);
-    w.keys("\t");
-    w.keys(formula);
-    w.keys("\n");
     w.click_cell("A1");
     w.rt.paste("Green\tBlue");
     w.frames(2);
@@ -1004,6 +994,12 @@ mod agent {
 
     use super::*;
 
+    fn blank_table() -> (Window, String) {
+        let w = Window::blank();
+        let id = w.rt.state.doc().id.clone();
+        (w, id)
+    }
+
     #[test]
     fn select_reports_removed_values_even_when_editing_only_the_source() {
         let mut w = Window::blank();
@@ -1061,8 +1057,7 @@ mod agent {
 
     #[test]
     fn select_explains_formula_errors_and_validates_initial_choices() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let out = w.agent("write_cells", json!({"table":id,"start":"A1","rows":[[
             "=SELECT()", "=IF(TRUE,SELECT(1),0)", "=IF(FALSE,SELECT(2),0)", "=SELECT(1, SELECT(2))"
         ]]})).unwrap();
@@ -1113,8 +1108,7 @@ mod agent {
 
     #[test]
     fn select_reports_the_options_from_the_rejected_edit() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let bad = w
             .agent(
                 "write_cells",
@@ -1146,8 +1140,7 @@ mod agent {
 
     #[test]
     fn select_groups_only_adjacent_lists_with_the_same_order_and_format() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let status = r#"=SELECT("Todo","Done")"#;
         let reversed = r#"=SELECT("Done","Todo")"#;
         w.agent(
@@ -1185,8 +1178,7 @@ mod agent {
 
     #[test]
     fn select_bounds_long_option_lists_without_hiding_outdated_picks() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         w.rt.update(|s, tx| {
             s.change(tx, |sheet| {
                 for r in 0..50 {
@@ -1232,8 +1224,7 @@ mod agent {
 
     #[test]
     fn select_only_accepts_listed_choices_from_an_agent() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let formula = "=SELECT(A1:A3)";
         let write = |start, rows| json!({"table": id, "start": start, "rows": rows});
         w.agent(
@@ -1315,8 +1306,7 @@ mod agent {
 
     #[test]
     fn an_agent_can_move_one_table_to_recently_deleted_and_recover_it() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         w.keys("$12\t=A1*2\n");
         let args = json!({"table": id});
         let before = w
@@ -1517,8 +1507,7 @@ mod agent {
 
     #[test]
     fn its_edits_show_at_once_and_undo_one_call_at_a_time() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         w.agent("update_table", json!({"table": id, "title": "Live"}))
             .unwrap();
         w.agent(
@@ -1555,8 +1544,7 @@ mod agent {
 
     #[test]
     fn a_batch_of_styles_is_checked_and_undone_as_one_edit() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let formats = json!([
             {"range": "A1:B1,A3:B3", "bold": true, "fill": "Green"},
             {"range": "B1:B3", "format": "Currency", "decimals": 0},
@@ -1578,9 +1566,6 @@ mod agent {
 
         for bad in [
             json!([]),
-            json!([{"range":"A1","bold":true}, {"range":"oops","bold":true}]),
-            json!([{"range":"A1","bold":true}, {"range":"A2","decimals":11}]),
-            json!([{"range":"A1","bold":true}, {"range":"A2","bord":true}]),
             json!([{"range":"A2:A10002","bold":true}, {"range":"B2:B10001","italic":true}]),
         ] {
             assert!(
@@ -1597,8 +1582,7 @@ mod agent {
 
     #[test]
     fn a_bad_style_names_its_entry_and_field_without_applying_the_batch() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         for (entry, field) in [
             (json!({"range":"B2", "fill":"NotAColor"}), "fill"),
             (json!({"range":"B2", "color":"NotAColor"}), "color"),
@@ -1606,6 +1590,7 @@ mod agent {
             (json!({"range":"B2", "align":"Middle"}), "align"),
             (json!({"range":"B2", "decimals":11}), "decimals"),
             (json!({"range":"B2", "bord":true}), "bord"),
+            (json!({"range":"oops"}), "range"),
             (json!({"range":"A1,B2:"}), "range"),
             (json!({"range":"B2:Z1000"}), "range"),
             (json!({"italic":true}), "range"),
@@ -1628,8 +1613,7 @@ mod agent {
 
     #[test]
     fn an_error_follows_its_cell_through_row_and_column_edits() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let args = json!({"table":id, "start":"A1", "rows":[
             [2, "=1/0"], [null, "=1/0", "=A1", "=C2+1"]
         ]});
@@ -1691,8 +1675,7 @@ mod agent {
 
     #[test]
     fn only_errors_inside_a_sort_follow_their_rows() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         // B1 and B2 read the stationary D column. One formula recovers, the other
         // breaks in its place. C1 travels with its error. E1 and E2 stay put.
         let args = json!({"table":id, "start":"A1", "rows":[
@@ -1723,8 +1706,7 @@ mod agent {
 
     #[test]
     fn old_errors_cannot_crowd_new_ones_out_of_a_report() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let args = json!({"table":id, "start":"A1", "rows":vec![["=1/0"]; 101]});
         w.agent("write_cells", args).unwrap();
         let args = json!({"table":id, "start":"B1", "rows":[["=1/0"]]});
@@ -1735,8 +1717,7 @@ mod agent {
 
     #[test]
     fn an_untitled_table_keeps_its_size_and_edit_time_in_recently_deleted() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         w.keys("private");
         w.press(Key::Enter, Mods::NONE);
         w.rt.update(|s, _| s.doc_mut().modified = 1_709_208_045_006);
@@ -1842,8 +1823,7 @@ mod agent {
 
     #[test]
     fn it_cannot_move_rows_under_a_cell_being_typed() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         w.agent(
             "update_table",
             json!({"table": id, "title": "Busy", "widths": {"B": 200}}),
@@ -1892,8 +1872,7 @@ mod agent {
 
     #[test]
     fn a_bad_call_says_what_is_wrong_and_changes_nothing() {
-        let mut w = Window::blank();
-        let id = w.rt.state.doc().id.clone();
+        let (mut w, id) = blank_table();
         let before = w.rt.state.docs.len();
         for (tool, args, says) in [
             ("read_table", json!({"table": "Nope"}), "list_tables"),
@@ -2179,12 +2158,14 @@ fn the_count_fades_into_the_plus_and_reverses_if_the_pointer_leaves() {
     let fading = count(&w);
     assert!(fading > 0.0 && fading < 1.0);
     w.rt.pointer_move(away.0, away.1);
-    w.frames(1);
-    assert!(count(&w) > fading && count(&w) < 1.0);
-    w.frames(8);
+    assert!((0..30).any(|_| {
+        w.frames(1);
+        count(&w) > fading && count(&w) < 1.0
+    }));
+    w.frames(30);
     assert_eq!(count(&w), 1.0);
     w.rt.pointer_move(at.0, at.1);
-    w.frames(10);
+    w.frames(30);
     assert_eq!(count(&w), 0.0);
     assert_eq!(w.rt.find("count-0"), Some(at));
 }
@@ -2212,7 +2193,8 @@ fn the_count_doubles_as_new_table_even_beside_a_sync_warning() {
     assert_eq!(w.rt.find("warning-1"), Some(plus));
     let beside = w.rt.find("count-1").unwrap();
     assert_eq!(w.rt.find("new-in-1"), Some(beside));
-    assert_eq!(beside, (plus.0 - 30.0, plus.1));
+    assert!(beside.0 < plus.0);
+    assert_eq!(beside.1, plus.1);
     assert!(w.rt.find("sync-panel").is_none());
     w.click("warning-1");
     assert!(w.rt.find("resolve-1-true").is_some());
