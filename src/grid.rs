@@ -490,16 +490,8 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
                         texts.push(placeholder(sheet, p, x, y));
                     }
                     texts.push(
-                        el().key(format!("pick-{p}"))
-                            .role("button")
-                            .label(format!("{help} for {p}"))
-                            .help(help)
-                            .has_popup(rune::HasPopup::Listbox)
-                            .absolute(x + w - PICKER_W, y + 3.0)
-                            .size(20.0, 20.0)
-                            .radius(5.0)
-                            .hover(t.hover)
-                            .press(t.press)
+                        picker_button(t, p, x + w, y, help)
+                            .expanded(false)
                             .on_press(move |s: &mut App, tx: &mut Tx| {
                                 s.open_picker(p, "", tx);
                             }),
@@ -535,19 +527,35 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         && (layer.rows.0..layer.rows.1).contains(&e.pos.row)
     {
         out.push(editor(app, t, layer, e.pos, e.place));
-        if e.place == Place::Picker
-            && app.input.text.is_empty()
-            && sheet.cell(e.pos).is_some_and(|c| c.choice.is_none())
-        {
-            out.push(placeholder(
-                sheet,
-                e.pos,
-                col_x(sheet, e.pos.col),
-                layer.y(e.pos.row),
-            ));
+        if e.place == Place::Picker {
+            let p = e.pos;
+            let (x, y) = (col_x(sheet, p.col), layer.y(p.row));
+            if app.input.text.is_empty() && sheet.cell(p).is_some_and(|c| c.choice.is_none()) {
+                out.push(placeholder(sheet, p, x, y));
+            }
+            out.push(
+                picker_button(t, p, x + sheet.width(p.col), y, "Close options")
+                    .expanded(true)
+                    .center()
+                    .child(icon(&icons::CHEVRON, 16.0).color(t.muted))
+                    .on_press(App::cancel_edit),
+            );
         }
     }
     out
+}
+
+fn picker_button(t: &Theme, p: Pos, right: f32, y: f32, help: &'static str) -> El {
+    el().key(format!("pick-{p}"))
+        .role("button")
+        .label(format!("{help} for {p}"))
+        .help(help)
+        .has_popup(rune::HasPopup::Listbox)
+        .absolute(right - PICKER_W, y + 3.0)
+        .size(20.0, 20.0)
+        .radius(5.0)
+        .hover(t.hover)
+        .press(t.press)
 }
 
 /// Keep the same pointer target over the empty placeholder after the first click.
@@ -868,10 +876,14 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
             .px(PAD)
             .inert();
     }
-    // Grows with its text, to the edge of the view.
-    let edge = app.scroll.get()[0] + app.viewport[2] - GUTTER - 8.0;
-    let want = text_width(&app.input.text, style.bold) + 2.0 * PAD + 16.0;
-    let w = want.min(edge - x).max(w);
+    // The filter scrolls inside the cell so its arrow stays put.
+    let w = if place == Place::Picker {
+        w
+    } else {
+        let edge = app.scroll.get()[0] + app.viewport[2] - GUTTER - 8.0;
+        let want = text_width(&app.input.text, style.bold) + 2.0 * PAD + 16.0;
+        want.min(edge - x).max(w)
+    };
     let mut field = text_input(&app.input, cell_font(style.bold, style.italic))
         .key(Place::Cell.key())
         .label(format!("Edit {p}"))
@@ -890,6 +902,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
     {
         let shown = app.calc.display(sheet, p);
         field = field
+            .pr(PICKER_W + 1.0)
             .role("combobox")
             .label(format!("Filter options for {p}"))
             .has_popup(rune::HasPopup::Listbox)

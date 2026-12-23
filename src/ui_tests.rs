@@ -200,6 +200,25 @@ fn select_opens_on_an_empty_cell_click_and_double_click_edits_the_formula() {
 }
 
 #[test]
+fn select_keeps_its_arrow_while_filtering_and_closes_without_picking() {
+    let mut w = Window::blank();
+    w.keys("=SELECT(\"Todo\",\"Done\")\n");
+    let arrow = w.rt.find("pick-A1").unwrap();
+    w.click_cell("A1");
+    assert_eq!(w.rt.find("pick-A1"), Some(arrow));
+    w.keys("do\n");
+    assert_eq!(w.shown("A1"), "Done");
+    w.click("pick-A1");
+    w.keys("a long query that doesn't match");
+    assert_eq!(w.rt.find("pick-A1"), Some(arrow));
+    w.click("pick-A1");
+    assert!(w.rt.state.editing.is_none());
+    assert_eq!(w.shown("A1"), "Done");
+    w.press(Key::Function(2), Mods::NONE);
+    assert!(w.rt.find("pick-A1").is_none());
+}
+
+#[test]
 fn select_filters_and_commits_only_an_option() {
     let mut w = Window::blank();
     w.keys("=select(\"Todo\",\"Doing\",\"Done\")\n");
