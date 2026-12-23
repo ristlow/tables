@@ -548,6 +548,56 @@ fn rows_from_another_app_paste_as_cells() {
 }
 
 #[test]
+fn the_grid_headers_leave_the_outline_and_fill_handle_whole() {
+    use crate::grid::{GUTTER, HEAD_H, ROW_H, SCROLLER};
+
+    let mut w = Window::blank();
+    w.keys("=SELECT(\"Todo\",\"Done\")\n");
+    w.press(Key::Up, Mods::NONE);
+    // The test window draws two pixels per point. Compare all four edges to the
+    // right edge, which is clear of the row and column headers.
+    let px = |points: f32| (points * 2.0) as usize;
+    let (left, top) = (px(GUTTER), px(HEAD_H));
+    let right = left + px(w.rt.state.sheet().width(0));
+    let bottom = top + px(ROW_H);
+    let (x, y) = ((left + right) / 2, (top + bottom) / 2);
+    let check = |w: &mut Window| {
+        let image = w.rt.capture_subtree_pixels(SCROLLER).unwrap();
+        let (width, _, rgba) = image.to_rgba().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let i = (y * width as usize + x) * 4;
+            &rgba[i..i + 4]
+        };
+        let accent = pixel(right - 1, y);
+        assert_eq!(pixel(left, top), accent);
+        assert_eq!(pixel(right - 1, top), accent);
+        assert_eq!(pixel(left, bottom - 1), accent);
+        for i in 0..px(2.0) {
+            assert_eq!(pixel(left + i, y), accent);
+            assert_eq!(pixel(right - 1 - i, y), accent);
+            assert_eq!(pixel(x, top + i), accent);
+            assert_eq!(pixel(x, bottom - 1 - i), accent);
+        }
+        if w.rt.state.editing.is_none() {
+            assert_eq!(pixel(right - 2, bottom + 1), accent);
+        }
+    };
+    for pinned in [false, true] {
+        if pinned {
+            w.rt.update(|s, tx| {
+                s.command("header", tx);
+            });
+            w.frames(2);
+        }
+        check(&mut w);
+        w.click_cell("A1");
+        assert!(w.rt.state.picking());
+        check(&mut w);
+        w.press(Key::Escape, Mods::NONE);
+    }
+}
+
+#[test]
 fn dragging_the_fill_handle_continues_a_series() {
     let mut w = Window::blank();
     w.keys("10\n20\n");

@@ -424,7 +424,8 @@ fn boxed(app: &App, layer: Layer, r: Rect) -> El {
     let sheet = app.sheet();
     let x = col_x(sheet, r.min.col);
     let w = col_x(sheet, r.max.col + 1) - x;
-    let top = r.min.row.max(layer.rows.0);
+    // Keep the top border above the visible rows when a range starts in the pinned row.
+    let top = r.min.row.max(layer.rows.0.saturating_sub(1));
     el().absolute(x, layer.y(top))
         .size(w, layer.y(r.max.row + 1) - layer.y(top))
         .inert()
@@ -522,7 +523,25 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         }
     }
     out.extend(texts);
-    out.extend(marks(app, t, layer));
+    let marks = marks(app, t, layer);
+    if sheet.header && layer.rows.0 == 0 {
+        // Clip a range that continues into the scrolling rows, leaving the editor free
+        // to cast its shadow past the divider. Draw the divider under the selection.
+        out.push(
+            el().absolute(0.0, 0.0)
+                .size(x1, y1)
+                .clip_soft(0.0)
+                .inert()
+                .child(
+                    el().absolute(x0, y1 - hair)
+                        .size(x1 - x0, hair)
+                        .fill(t.edge),
+                )
+                .children(marks),
+        );
+    } else {
+        out.extend(marks);
+    }
     if let Some(e) = &app.editing
         && (layer.rows.0..layer.rows.1).contains(&e.pos.row)
     {
@@ -741,8 +760,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
         out.push(
             boxed(app, layer, c.rect)
                 .key("copied")
-                .border(1.0, t.accent.alpha(0.55))
-                .radius(2.0),
+                .border(1.0, t.accent.alpha(0.55)),
         );
     }
     if let Some(e) = &app.editing {
@@ -755,8 +773,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
                         boxed(app, layer, r)
                             .key(format!("ref-{i}"))
                             .fill(c.alpha(0.08))
-                            .border(1.5, c)
-                            .radius(2.0),
+                            .border(1.5, c),
                     );
                 }
             }
@@ -765,8 +782,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
             out.push(
                 boxed(app, layer, Rect::cell(e.pos))
                     .key("selection")
-                    .border(2.0, t.accent)
-                    .radius(2.0),
+                    .border(2.0, t.accent),
             );
         }
         return out;
@@ -799,12 +815,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
             out.push(one.key("active").border(1.0, t.accent.alpha(0.6)));
         }
     }
-    out.push(
-        boxed(app, layer, r)
-            .key("selection")
-            .border(2.0, t.accent)
-            .radius(2.0),
-    );
+    out.push(boxed(app, layer, r).key("selection").border(2.0, t.accent));
     if let Some(Hold::Fill(dst)) = app.hold
         && meets(layer, dst)
     {
@@ -812,8 +823,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
             boxed(app, layer, dst)
                 .key("fill")
                 .fill(t.accent.alpha(0.06))
-                .border(1.0, t.accent)
-                .radius(2.0),
+                .border(1.0, t.accent),
         );
     }
     if !frozen
@@ -894,7 +904,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         .no_focus_ring()
         .grow(1.0)
         .h_full()
-        .px(PAD + 1.0)
+        .px(PAD)
         .on_edit(|s: &mut App| &mut s.input)
         .on_input_key(App::edit_key);
     if place == Place::Picker
@@ -902,7 +912,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
     {
         let shown = app.calc.display(sheet, p);
         field = field
-            .pr(PICKER_W + 1.0)
+            .pr(PICKER_W)
             .role("combobox")
             .label(format!("Filter options for {p}"))
             .has_popup(rune::HasPopup::Listbox)
@@ -930,11 +940,10 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         }
     }
     el().key("editor")
-        .absolute(x - 1.0, y - 1.0)
-        .size(w + 2.0, ROW_H + 2.0)
+        .absolute(x, y)
+        .size(w, ROW_H)
         .fill(t.bg)
         .border(2.0, t.accent)
-        .radius(4.0)
         .shadow(2.0, 10.0, t.shadow)
         .child(field)
 }
@@ -1041,18 +1050,16 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
         .key("strip")
         .absolute(GUTTER, 0.0)
         .size(width, top)
-        .clip_soft(0.0)
         .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, Zone::Strip))
         .on_secondary_press(|s: &mut App, at, tx| context_menu(s, at, tx, Zone::Strip))
-        .children(letters(app, t));
+        .children(letters(app, t))
+        .child(rule(0.0, HEAD_H - hair, width, hair, t.edge));
     if sheet.header {
         let head = Layer {
             rows: (0, 1),
             origin: (0, HEAD_H),
         };
-        strip = strip
-            .child(rule(0.0, HEAD_H - hair, width, hair, t.edge))
-            .children(layer(app, t, hair, head));
+        strip = strip.children(layer(app, t, hair, head));
     }
     let mut corner = el()
         .key("corner")
@@ -1084,8 +1091,7 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
                 .size(GUTTER + width, HEAD_H)
                 .fill(t.header),
         )
-        .child(strip)
-        .child(rule(0.0, top - hair, GUTTER + width, hair, t.edge));
+        .child(strip);
     // The top of a handle on the header row, over the divider and under the corner.
     if sheet.header
         && let Some(p) = handle_corner(app).filter(|p| p.row == 0)
