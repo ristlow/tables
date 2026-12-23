@@ -572,12 +572,13 @@ fn the_grid_headers_leave_the_outline_and_fill_handle_whole() {
         assert_eq!(pixel(left, top), accent);
         assert_eq!(pixel(right - 1, top), accent);
         assert_eq!(pixel(left, bottom - 1), accent);
-        for i in 0..px(2.0) {
+        for i in 0..px(1.0) {
             assert_eq!(pixel(left + i, y), accent);
             assert_eq!(pixel(right - 1 - i, y), accent);
             assert_eq!(pixel(x, top + i), accent);
             assert_eq!(pixel(x, bottom - 1 - i), accent);
         }
+        assert_ne!(pixel(x, top + px(1.0)), accent);
         if w.rt.state.editing.is_none() {
             assert_eq!(pixel(right - 2, bottom + 1), accent);
         }

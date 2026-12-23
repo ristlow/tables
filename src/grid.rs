@@ -773,7 +773,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
                         boxed(app, layer, r)
                             .key(format!("ref-{i}"))
                             .fill(c.alpha(0.08))
-                            .border(1.5, c),
+                            .border(1.0, c),
                     );
                 }
             }
@@ -782,7 +782,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
             out.push(
                 boxed(app, layer, Rect::cell(e.pos))
                     .key("selection")
-                    .border(2.0, t.accent),
+                    .border(1.0, t.accent),
             );
         }
         return out;
@@ -798,7 +798,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
         out.push(
             fill_handle(t, at)
                 .key("fill-handle-below")
-                .sticky_top(strip_height(app.sheet()) - 8.0),
+                .sticky_top(strip_height(app.sheet()) - 7.5),
         );
     }
     if !meets(layer, r) {
@@ -815,7 +815,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
             out.push(one.key("active").border(1.0, t.accent.alpha(0.6)));
         }
     }
-    out.push(boxed(app, layer, r).key("selection").border(2.0, t.accent));
+    out.push(boxed(app, layer, r).key("selection").border(1.0, t.accent));
     if let Some(Hold::Fill(dst)) = app.hold
         && meets(layer, dst)
     {
@@ -845,7 +845,7 @@ fn handle_corner(app: &App) -> Option<Pos> {
 
 /// A small dot in a larger target, centred on the selection's bottom-right corner at `(x, y)`.
 fn fill_handle(t: &Theme, (x, y): (f32, f32)) -> El {
-    el().absolute(x - 8.0, y - 8.0)
+    el().absolute(x - 7.5, y - 7.5)
         .size(14.0, 14.0)
         .center()
         .cursor(Cursor::Crosshair)
@@ -943,7 +943,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         .absolute(x, y)
         .size(w, ROW_H)
         .fill(t.bg)
-        .border(2.0, t.accent)
+        .border(1.0, t.accent)
         .shadow(2.0, 10.0, t.shadow)
         .child(field)
 }
