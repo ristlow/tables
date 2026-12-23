@@ -967,11 +967,8 @@ impl Calc {
                 let expr = &formulas[&p].expr;
                 if let Some(args) = expr.choices() {
                     let cell = &sheet.cells()[&p];
-                    match lists.resolve(&env, cell, args) {
-                        Ok(mut list) => {
-                            if let Some(input) = picks.get(&p) {
-                                list.selected = list.find(input);
-                            }
+                    match lists.resolve(&env, cell, args, picks.get(&p)) {
+                        Ok(list) => {
                             // Leave an unpicked cell out of the values map so it counts as blank.
                             let item = list.picked().or(cell.choice.as_deref());
                             if let Some(item) = item {

@@ -1,6 +1,6 @@
 //! A SELECT cell keeps the value picked, even if the source is later sorted or edited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -62,15 +62,6 @@ pub struct Choices {
 }
 
 impl Choices {
-    fn new(items: Rc<[Choice]>, picked: Option<&Choice>) -> Self {
-        let selected = picked.and_then(|v| items.iter().position(|item| item.matches(v)));
-        Self {
-            items,
-            selected,
-            missing: picked.is_some() && selected.is_none(),
-        }
-    }
-
     pub fn same_options(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.items, &other.items)
             || (self.items.len() == other.items.len()
@@ -84,13 +75,33 @@ impl Choices {
     pub fn picked(&self) -> Option<&Choice> {
         self.selected.map(|i| &self.items[i])
     }
+}
 
-    /// Prefer the exact type when text and a number or boolean look alike.
-    /// A pasted label can also name a formatted number.
-    pub fn find(&self, input: &Choice) -> Option<usize> {
-        if let Some(i) = self.items.iter().position(|item| item.matches(input)) {
-            return Some(i);
+/// Keep the positions used to skip duplicates until every row has found its pick.
+#[derive(Default)]
+struct Options {
+    items: Rc<[Choice]>,
+    texts: HashMap<Rc<str>, usize>,
+    numbers: HashMap<u64, usize>,
+    bools: HashMap<bool, usize>,
+}
+
+fn number_key(n: f64) -> u64 {
+    if n == 0.0 { 0 } else { n.to_bits() }
+}
+
+impl Options {
+    fn position(&self, choice: &Choice) -> Option<usize> {
+        match choice {
+            Choice::Text(s) => self.texts.get(s.as_str()),
+            Choice::Number(n, _) => self.numbers.get(&number_key(*n)),
+            Choice::Bool(b) => self.bools.get(b),
         }
+        .copied()
+    }
+
+    /// A pasted label can also name a formatted number.
+    fn by_label(&self, input: &Choice) -> Option<usize> {
         let label = input.label();
         self.items
             .iter()
@@ -106,18 +117,24 @@ impl Choices {
 /// is the same in every row, but an expression like ROW() depends on its position.
 #[derive(Default)]
 pub struct Lists {
-    shared: HashMap<Rc<str>, Res<Rc<[Choice]>>>,
+    shared: HashMap<Rc<str>, Res<Rc<Options>>>,
 }
 
 impl Lists {
-    pub fn resolve(&mut self, env: &Env<'_>, cell: &Cell, args: &[Expr]) -> Res<Choices> {
+    pub fn resolve(
+        &mut self,
+        env: &Env<'_>,
+        cell: &Cell,
+        args: &[Expr],
+        input: Option<&Choice>,
+    ) -> Res<Choices> {
         let share = args.iter().all(|arg| {
             matches!(
                 arg,
                 Expr::Ref(_) | Expr::Str(_) | Expr::Num(_) | Expr::Bool(_)
             )
         });
-        let items = if share {
+        let list = if share {
             self.shared
                 .entry(cell.input.clone())
                 .or_insert_with(|| options(env, args))
@@ -126,37 +143,46 @@ impl Lists {
             options(env, args)
         };
         let picked = cell.choice.as_deref();
-        let items = match items {
-            Ok(items) => items,
+        let list = match list {
+            Ok(list) => list,
             // A broken source mustn't erase a value already in use.
             Err(e) if e != ErrorKind::Circular && picked.is_some() => Rc::default(),
             Err(e) => return Err(e),
         };
-        Ok(Choices::new(items, picked))
+        let selected = match input {
+            Some(v) => list.position(v).or_else(|| list.by_label(v)),
+            None => picked.and_then(|v| list.position(v)),
+        };
+        Ok(Choices {
+            items: list.items.clone(),
+            selected,
+            missing: picked.is_some() && selected.is_none(),
+        })
     }
 }
 
 /// Read each argument in order, and each range row by row. Compare typed values before
 /// formatting so, for example, the number 7 and the text "007" remain distinct.
-fn options(env: &Env<'_>, args: &[Expr]) -> Res<Rc<[Choice]>> {
+fn options(env: &Env<'_>, args: &[Expr]) -> Res<Rc<Options>> {
     let mut items = Vec::new();
-    let mut texts = HashSet::new();
-    let mut numbers = HashSet::new();
-    let mut bools = HashSet::new();
+    let mut list = Options::default();
     let mut add = |v: &Value, format| {
-        let item = match v {
-            Value::Text(s) if !s.trim().is_empty() && texts.insert(s.clone()) => {
-                Choice::Text(s.to_string())
-            }
-            Value::Num(n)
-                if n.is_finite() && numbers.insert(if *n == 0.0 { 0 } else { n.to_bits() }) =>
-            {
-                Choice::Number(*n, format)
-            }
-            Value::Bool(b) if bools.insert(*b) => Choice::Bool(*b),
+        let next = items.len();
+        let (index, item) = match v {
+            Value::Text(s) if !s.trim().is_empty() => (
+                list.texts.entry(s.clone()).or_insert(next),
+                Choice::Text(s.to_string()),
+            ),
+            Value::Num(n) if n.is_finite() => (
+                list.numbers.entry(number_key(*n)).or_insert(next),
+                Choice::Number(*n, format),
+            ),
+            Value::Bool(b) => (list.bools.entry(*b).or_insert(next), Choice::Bool(*b)),
             _ => return,
         };
-        items.push(item);
+        if *index == next {
+            items.push(item);
+        }
     };
     for arg in args {
         match env.arg(arg) {
@@ -177,5 +203,6 @@ fn options(env: &Env<'_>, args: &[Expr]) -> Res<Rc<[Choice]>> {
             }
         }
     }
-    Ok(items.into())
+    list.items = items.into();
+    Ok(Rc::new(list))
 }
