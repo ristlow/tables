@@ -458,6 +458,7 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     }
 
     let editing = app.editing.as_ref().map(|e| e.pos);
+    let can_point = app.can_point();
     let mut texts = Vec::new();
     let mut x = x0;
     for c in cols.0..cols.1 {
@@ -477,7 +478,7 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
             if !cell.input.is_empty() && editing != Some(*p) {
                 texts.push(CellText::new(sheet, &app.calc, editing, *p, x).view(t, y));
                 if let Some(list) = app.calc.choices(*p)
-                    && !app.can_point()
+                    && !can_point
                 {
                     let p = *p;
                     let help = if list.missing {

@@ -420,6 +420,38 @@ fn return_completes_the_usual_function_first() {
 }
 
 #[test]
+fn function_names_are_only_completed_outside_quotes() {
+    let mut w = Window::blank();
+    let formula = r#"=SELECT("A", "A", "B")"#;
+    w.keys(formula);
+    w.press(Key::Function(2), Mods::NONE);
+    let caret = formula.rfind('A').unwrap() + 1;
+    for _ in caret..formula.len() {
+        w.press(Key::Left, Mods::NONE);
+    }
+    assert_eq!(w.rt.state.input.range().1, caret);
+    assert!(w.rt.find("completions").is_none());
+    w.keys("\n");
+    assert_eq!(w.input("A1"), formula);
+
+    w.click("bar");
+    w.keys(r#"=IF(TRUE, "Say ""A"#);
+    assert!(w.rt.find("completions").is_none());
+    w.keys(r#"""", A"#);
+    assert!(w.rt.find("fn-AVERAGE").is_some());
+    w.keys("\t");
+    assert_eq!(w.rt.state.input.text, r#"=IF(TRUE, "Say ""A""", AVERAGE("#);
+}
+
+#[test]
+fn operators_in_quoted_text_do_not_start_a_reference() {
+    let mut w = Window::blank();
+    w.keys(r#"=SELECT("A+"#);
+    w.press(Key::Right, Mods::NONE);
+    assert_eq!(w.rt.state.input.text, r#"=SELECT("A+"#);
+}
+
+#[test]
 fn pressing_cells_while_writing_a_formula_names_them() {
     let mut w = Window::blank();
     w.keys("2\n3\n4\n=sum(");

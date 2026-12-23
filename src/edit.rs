@@ -210,7 +210,8 @@ impl App {
     pub fn can_point(&self) -> bool {
         let Some(e) = &self.editing else { return false };
         let (text, caret) = (&self.input.text, self.caret());
-        if e.place == Place::Picker || !text.starts_with('=') || caret == 0 {
+        let head = &text[..caret];
+        if e.place == Place::Picker || !head.starts_with('=') || in_string(head) {
             return false;
         }
         if let Some((start, s)) = &e.pointed
@@ -219,7 +220,7 @@ impl App {
         {
             return true;
         }
-        let before = text[..caret].trim_end().chars().next_back();
+        let before = head.trim_end().chars().next_back();
         let after = text[caret..].chars().next();
         before.is_some_and(|c| "=+-*/^&(,;<>:".contains(c))
             && !after.is_some_and(|c| c.is_alphanumeric() || c == '$')
@@ -243,13 +244,14 @@ impl App {
 
     /// Function names starting with the word at the caret.
     pub fn completions(&self) -> Vec<&'static Function> {
-        if self.editing.is_none() || !self.input.text.starts_with('=') {
+        let (head, tail) = self.input.text.split_at(self.caret());
+        if self.editing.is_none() || !head.starts_with('=') || in_string(head) {
             return Vec::new();
         }
-        let word = word_before(&self.input.text[..self.caret()]).to_ascii_uppercase();
+        let word = word_before(head).to_ascii_uppercase();
         if word.is_empty()
             || !word.starts_with(|c: char| c.is_ascii_alphabetic())
-            || self.input.text[self.caret()..].starts_with('(')
+            || tail.starts_with('(')
         {
             return Vec::new();
         }
@@ -391,6 +393,11 @@ impl App {
         self.input.set_selection(span.start, span.end);
         self.input.insert(&r.to_string());
     }
+}
+
+/// Quotes inside a string are doubled, so an odd count before the caret leaves it open.
+fn in_string(head: &str) -> bool {
+    head.matches('"').count() % 2 == 1
 }
 
 fn word_before(text: &str) -> &str {
