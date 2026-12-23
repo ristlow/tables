@@ -2,6 +2,8 @@
 
 Tables is a minimal, native spreadsheet app for macOS. It's like Apple Notes for Excel.
 
+This fork of [Taylor Otwell’s Tables](https://github.com/taylorotwell/tables) adds per-table locations, searchable dropdowns, color-coded formula references and new MCP tools. [See the features together](#feature-gallery).
+
 - Over 100 of the functions you already know, from `SUM` and `IF` to `XLOOKUP`.
 - Currency, percent and date formats, text styles, and cell colors.
 - Sorting, filling, and undo.
@@ -14,13 +16,15 @@ Tables is written in Rust with [Rune](https://github.com/anomalyco/rune).
 <p align="center">
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
-<img src="assets/screenshot-light.png" width="750" alt="Tables showing a monthly budget">
+<img src="assets/screenshot-light.png" width="750" alt="The original Tables app showing a monthly budget">
 </picture>
 </p>
 
 ## Installing Tables
 
-[Download Tables](https://github.com/taylorotwell/tables/releases/latest/download/Tables.zip), unzip it, and move it to your Applications folder. It requires a Mac with Apple silicon.
+To build this fork, clone it on an Apple silicon Mac with Rust and Xcode installed. Run `scripts/mac-app.sh` from the repository root. It creates `dist/Tables.app`, signed for your Mac.
+
+The [official Tables download](https://github.com/taylorotwell/tables/releases/latest/download/Tables.zip) contains the upstream version. Both builds use the same local library. Quit Tables and back up your tables before switching builds.
 
 ## Keeping Tables
 
@@ -72,6 +76,8 @@ After an edit, `errors` lists current formula errors, if any. Check `new_errors`
 
 `delete_table` moves one table to Recently Deleted for 30 days. For a synced table, this also removes the file from the drive. `list_deleted_tables` shows the used range, last edit, deletion time and days left for each recoverable table in a visible location. Times are in UTC. `restore_table` puts one back in its original location. Only you can delete a table permanently before the 30 days are up, from Recently Deleted in Tables.
 
+The commands below assume you have moved the build you want to use to Applications.
+
 To add Tables to Claude Code:
 
 ```bash
@@ -85,3 +91,12 @@ codex mcp add tables -- /Applications/Tables.app/Contents/MacOS/Tables mcp
 ```
 
 Then ask for something like "Make a table comparing these three quotes". Tables opens by itself if it is closed.
+
+## Feature Gallery
+
+View the examples at full size in [light mode](assets/features-light.png) or [dark mode](assets/features-dark.png).
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/features-dark.png">
+<img src="assets/features-light.png" width="924" alt="An iCloud project and its status dropdown beside local and Dropbox tables, matching colors in the formula bar and grid, a formatted range returned over MCP, and options to restore tables or leave the iCloud folder empty.">
+</picture>
