@@ -849,7 +849,10 @@ fn clicking_the_name_selects_it_and_a_second_click_places_the_caret() {
     w.click("title");
     w.keys("s\n");
     let title = &w.rt.state.doc().title;
-    assert_eq!((title.len(), title.replacen('s', "", 1).as_str()), (5, "Trip"));
+    assert_eq!(
+        (title.len(), title.replacen('s', "", 1).as_str()),
+        (5, "Trip")
+    );
 }
 
 #[test]
