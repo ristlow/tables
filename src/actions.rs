@@ -494,7 +494,7 @@ impl App {
             for p in dst.iter() {
                 let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h);
                 let mut cell = cells[(dr * w + dc) as usize].clone();
-                if !cell.is_formula() && picks.pick(&mut sheet, p, &cell.input) {
+                if !cell.is_formula() && picks.pick(&mut sheet, p, cell.input.as_ref()) {
                     continue;
                 }
                 if cell.is_formula() && !cut {

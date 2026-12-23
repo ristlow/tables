@@ -709,38 +709,65 @@ impl RowOrder {
 /// Picks in a paste or an agent write. The same edit can change the source list,
 /// so check these on the draft sheet, in formula dependency order.
 #[derive(Default)]
-pub struct Picks(BTreeMap<Pos, String>);
+pub struct Picks {
+    values: BTreeMap<Pos, Choice>,
+    formulas: BTreeMap<Pos, String>,
+}
 
 impl Picks {
     pub fn enter(&mut self, sheet: &mut Sheet, p: Pos, input: &str) {
-        if input.starts_with('=') || !self.pick(sheet, p, input) {
+        self.write(sheet, p, input, input);
+    }
+
+    /// An agent can supply a typed choice alongside the text we'd enter in an ordinary cell.
+    pub fn write(&mut self, sheet: &mut Sheet, p: Pos, input: &str, value: impl Into<Choice>) {
+        if !self.pick(sheet, p, value) {
             sheet.enter(p, input);
+        } else if input.starts_with('=') {
+            self.formulas.insert(p, input.into());
         }
     }
 
     /// Returns false for an ordinary cell, where copying also brings the style.
-    pub fn pick(&mut self, sheet: &mut Sheet, p: Pos, input: &str) -> bool {
+    pub fn pick(&mut self, sheet: &mut Sheet, p: Pos, input: impl Into<Choice>) -> bool {
         if !sheet.cell(p).is_some_and(Cell::is_select) {
             return false;
         }
-        if input.is_empty() {
+        let input = input.into();
+        if matches!(&input, Choice::Text(s) if s.is_empty()) {
             sheet.choose(p, None);
         } else {
-            self.0.insert(p, input.to_string());
+            self.values.insert(p, input);
         }
         true
     }
 
-    pub fn apply(self, sheet: &mut Sheet, now: f64) -> Result<(), (Pos, String, Option<Choices>)> {
-        if self.0.is_empty() {
+    pub fn apply(
+        mut self,
+        sheet: &mut Sheet,
+        now: f64,
+    ) -> Result<(), (Pos, String, Option<Choices>)> {
+        if self.values.is_empty() {
             return Ok(());
         }
         let mut calc = Calc::default();
-        calc.run_with(sheet, now, &self);
-        for (p, input) in self.0 {
+        calc.run_with(sheet, now, &self.values);
+        // A label like "=A1" is a choice first. Only unmatched formulas replace the
+        // dropdown. Recheck other picks if one of their source cells changed.
+        let count = self.values.len();
+        for (p, formula) in self.formulas {
+            if calc.choices(p).and_then(Choices::picked).is_none() {
+                sheet.enter(p, &formula);
+                self.values.remove(&p);
+            }
+        }
+        if self.values.len() < count && !self.values.is_empty() {
+            calc.run_with(sheet, now, &self.values);
+        }
+        for (p, input) in self.values {
             let Some(item) = calc.choices(p).and_then(Choices::picked) else {
                 // The rejected edit may be the only place this list exists.
-                return Err((p, input, calc.choices.remove(&p)));
+                return Err((p, input.label(), calc.choices.remove(&p)));
             };
             sheet.choose(p, Some(item));
         }
@@ -851,10 +878,10 @@ impl Calc {
     /// Formulas run after the ones they read, off an explicit stack: a column of ten thousand
     /// running totals is ten thousand deep, more than a browser's call stack holds.
     pub fn run(&mut self, sheet: &Sheet, now: f64) {
-        self.run_with(sheet, now, &Picks::default());
+        self.run_with(sheet, now, &BTreeMap::new());
     }
 
-    fn run_with(&mut self, sheet: &Sheet, now: f64, picks: &Picks) {
+    fn run_with(&mut self, sheet: &Sheet, now: f64, picks: &BTreeMap<Pos, Choice>) {
         self.seed.set(
             self.seed
                 .get()
@@ -942,7 +969,7 @@ impl Calc {
                     let cell = &sheet.cells()[&p];
                     match lists.resolve(&env, cell, args) {
                         Ok(mut list) => {
-                            if let Some(input) = picks.0.get(&p) {
+                            if let Some(input) = picks.get(&p) {
                                 list.selected = list.find(input);
                             }
                             // Leave an unpicked cell out of the values map so it counts as blank.

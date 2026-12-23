@@ -11,6 +11,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::app::{App, now_ms, now_serial};
 use crate::edit::tidy;
+use crate::engine::choices::Choice;
 use crate::engine::functions::FUNCTIONS;
 use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
 use crate::engine::sheet::Picks;
@@ -136,7 +137,8 @@ pub fn tools() -> Vec<Json> {
             "Read a table's cells. `rows` holds what each cell shows. `inputs` holds what was \
              entered, such as the formula, for cells where that differs. Reading one SELECT cell \
              returns `options`. In `options_by_cell`, adjacent dropdowns with the same options \
-             share a range key such as B2:B5. Check `missing_choices` for outdated values. If \
+             share a range key such as B2:B5. When labels repeat, `option_values` gives the \
+             typed choices for that range. Check `missing_choices` for outdated values. If \
              `option_counts` lists a shortened range, read one cell from it.",
             true,
             &["table"],
@@ -674,12 +676,22 @@ fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
 
         let n = items.len().min(options_left);
         options_left -= n;
-        let options = json!(
-            items[..n]
-                .iter()
-                .map(|item| item.label())
-                .collect::<Vec<_>>()
-        );
+        let labels: Vec<_> = items[..n].iter().map(Choice::label).collect();
+        let mut seen = HashSet::new();
+        if labels.iter().any(|label| !seen.insert(label)) {
+            // Only send a second list when the labels alone can't identify a choice.
+            out["option_values"][group.to_string()] = Json::Array(
+                items[..n]
+                    .iter()
+                    .map(|item| match item {
+                        Choice::Text(s) => json!(s),
+                        Choice::Number(n, _) => json!(n),
+                        Choice::Bool(b) => json!(b),
+                    })
+                    .collect(),
+            );
+        }
+        let options = json!(labels);
         if r.is_single() {
             out["options"] = options;
             if n < items.len() {
@@ -728,13 +740,22 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
                         return Err(format!("Only formula and choice are allowed in {p}."));
                     }
                     sheet.enter(p, &tidy(formula));
-                    let choice = literal(choice, p)?;
-                    if !picks.pick(sheet, p, &choice) {
+                    if !picks.pick(sheet, p, literal(choice, p)?) {
                         return Err(format!("{p} needs a SELECT formula to set a choice."));
                     }
                 }
-                Json::String(s) => picks.enter(sheet, p, &tidy(s)),
-                other => picks.enter(sheet, p, &literal(other, p)?),
+                Json::String(s) if s.starts_with('=') && sheet.style(p).format != Format::Text => {
+                    picks.write(sheet, p, &tidy(s), s.as_str());
+                }
+                Json::String(s) => picks.enter(sheet, p, s),
+                other => {
+                    let value = literal(other, p)?;
+                    let input = match other {
+                        Json::Number(n) => n.to_string(),
+                        _ => value.label(),
+                    };
+                    picks.write(sheet, p, &input, value);
+                }
             }
         }
     }
@@ -764,11 +785,14 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
         })
 }
 
-fn literal(value: &Json, p: Pos) -> Result<String, String> {
+fn literal(value: &Json, p: Pos) -> Result<Choice, String> {
     match value {
-        Json::String(s) => Ok(s.clone()),
-        Json::Bool(b) => Ok(b.to_string().to_uppercase()),
-        Json::Number(n) => Ok(n.to_string()),
+        Json::String(s) => Ok(Choice::Text(s.clone())),
+        Json::Bool(b) => Ok(Choice::Bool(*b)),
+        Json::Number(n) => n
+            .as_f64()
+            .map(|n| Choice::Number(n, Format::Auto))
+            .ok_or_else(|| format!("Use a finite number in {p}.")),
         _ => Err(format!("Use text, a number or a boolean in {p}.")),
     }
 }

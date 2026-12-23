@@ -50,6 +50,8 @@ Use `read_table` on one dropdown cell to see its `options`, or read a range for 
 
 In the `rows` passed to `create_table` or `write_cells`, use `{"formula":"=SELECT($A$2:$A$6)","choice":"Todo"}` to create a dropdown with an initial choice. To change it later, write the option itself or an empty string to clear the choice. An invalid choice leaves the entire edit unapplied. The error lists up to 100 options, including ones supplied in that edit.
 
+When two options look alike, `option_values` gives their underlying values by range. For example, in `=SELECT("7", 7)`, write `"7"` to pick the text or `7` to pick the number. A listed option like `"=A1"` takes precedence over replacing the dropdown with a formula.
+
 `format_cells` takes one range and style, or a list of them in `formats`. Tables checks the whole list first, then applies it in order. If a style is invalid, the error points to the field, such as `formats[1].fill` for the second entry, and nothing changes. Command-Z undoes the batch in one step.
 
 ```json

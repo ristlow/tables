@@ -17,6 +17,12 @@ pub enum Choice {
     Bool(bool),
 }
 
+impl From<&str> for Choice {
+    fn from(s: &str) -> Self {
+        Self::Text(s.into())
+    }
+}
+
 impl Choice {
     pub fn value(&self) -> Value {
         match self {
@@ -79,13 +85,18 @@ impl Choices {
         self.selected.map(|i| &self.items[i])
     }
 
-    /// A pasted value can be the displayed label or the underlying number.
-    pub fn find(&self, input: &str) -> Option<usize> {
+    /// Prefer the exact type when text and a number or boolean look alike.
+    /// A pasted label can also name a formatted number.
+    pub fn find(&self, input: &Choice) -> Option<usize> {
+        if let Some(i) = self.items.iter().position(|item| item.matches(input)) {
+            return Some(i);
+        }
+        let label = input.label();
         self.items
             .iter()
-            .position(|item| item.label() == input)
+            .position(|item| item.label() == label)
             .or_else(|| {
-                let value = value::parse_literal(input).0;
+                let value = value::parse_literal(&label).0;
                 self.items.iter().position(|item| item.value() == value)
             })
     }

@@ -377,6 +377,22 @@ fn select_checks_lists_against_the_same_paste_in_dependency_order() {
 }
 
 #[test]
+fn pasting_an_option_that_looks_like_a_formula_keeps_the_dropdown() {
+    let mut w = Window::blank();
+    let formula = r#"=SELECT("=A1","Other")"#;
+    w.keys(formula);
+    w.keys("\n");
+    w.click_cell("A1");
+    w.rt.paste("=A1");
+    w.frames(2);
+    assert_eq!(w.input("A1"), formula);
+    assert_eq!(w.shown("A1"), "=A1");
+    w.rt.paste("=1+2");
+    w.frames(2);
+    assert_eq!(w.shown("A1"), "3");
+}
+
+#[test]
 fn select_reopens_with_its_formula_and_choice() {
     let mut w = Window::blank();
     w.keys("Plum\nApricot\nPear\n");
@@ -1112,6 +1128,38 @@ mod agent {
         w.cmd('z');
         assert_eq!(w.input("A2"), "");
         assert_eq!(w.input("B2"), "");
+    }
+
+    #[test]
+    fn select_distinguishes_typed_choices_with_matching_labels() {
+        let (mut w, id) = blank_table();
+        let formula = r#"=SELECT("7",7,TRUE,"TRUE","=a1")"#;
+        let write = |rows| json!({"table":id, "start":"A1", "rows":rows});
+        w.agent(
+            "write_cells",
+            write(json!([[
+                {"formula":formula,"choice":7}, {"formula":formula,"choice":"TRUE"},
+                "=ISNUMBER(A1)", "=ISTEXT(B1)"
+            ]])),
+        )
+        .unwrap();
+        assert_eq!(w.shown("C1"), "TRUE");
+        assert_eq!(w.shown("D1"), "TRUE");
+        let read = w
+            .agent("read_table", json!({"table":id, "range":"A1:B1"}))
+            .unwrap();
+        assert_eq!(
+            read["option_values"]["A1:B1"],
+            json!(["7", 7.0, true, "TRUE", "=a1"])
+        );
+        w.agent("write_cells", write(json!([["7", true]]))).unwrap();
+        assert_eq!(w.shown("C1"), "FALSE");
+        assert_eq!(w.shown("D1"), "FALSE");
+        w.agent("write_cells", write(json!([["=a1", "=sum(1,2"]])))
+            .unwrap();
+        assert_eq!(w.shown("A1"), "=a1");
+        assert_eq!(w.input("A1"), formula);
+        assert_eq!(w.input("B1"), "=SUM(1,2)");
     }
 
     #[test]
