@@ -418,7 +418,7 @@ pub struct References {
 
 impl References {
     pub fn new(app: &App, t: &Theme) -> Self {
-        if app.editing.is_none() || app.picking() || app.style().format == Format::Text {
+        if !app.editing_formula() {
             return Self::default();
         }
         let mut ranges = Vec::new();

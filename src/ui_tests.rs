@@ -480,7 +480,7 @@ fn formula_references_match_their_outlines_in_both_editors() {
 }
 
 #[test]
-fn dropdown_filters_and_plain_text_do_not_highlight_references() {
+fn dropdown_filters_and_plain_text_leave_formula_editing_off() {
     let mut w = Window::blank();
     w.keys("=SELECT(B1:B2,\"=A1\")\n");
     w.click_cell("A1");
@@ -492,8 +492,13 @@ fn dropdown_filters_and_plain_text_do_not_highlight_references() {
     w.rt.update(|s, tx| {
         s.command("text", tx);
     });
-    w.keys("=A1");
+    w.keys("=a1");
     assert!(w.rt.find("ref-0").is_none());
+    w.press(Key::Function(4), Mods::NONE);
+    w.keys("+su");
+    assert!(w.rt.state.completions().is_empty());
+    w.keys("m(\n");
+    assert_eq!(w.input("C1"), "=a1+sum(");
 }
 
 #[test]

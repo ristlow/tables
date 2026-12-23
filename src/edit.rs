@@ -9,7 +9,7 @@ use crate::app::App;
 use crate::engine::functions::{COMMON, FUNCTIONS, Function};
 use crate::engine::parse::{self, Tok};
 use crate::engine::refs::Reference;
-use crate::engine::{Pos, Rect};
+use crate::engine::{Format, Pos, Rect};
 use crate::grid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +187,11 @@ impl App {
     pub fn commit(&mut self, tx: &mut Tx) {
         let Some(e) = self.editing.take() else { return };
         if e.place != Place::Picker {
-            let text = tidy(&self.input.text);
+            let text = if self.sheet().style(e.pos).format == Format::Text {
+                self.input.text.clone()
+            } else {
+                tidy(&self.input.text)
+            };
             if text != self.sheet().input(e.pos) {
                 self.change(tx, |s| s.enter(e.pos, &text));
             }
@@ -206,12 +210,19 @@ impl App {
         self.input.range().1
     }
 
+    pub fn editing_formula(&self) -> bool {
+        self.input.text.starts_with('=')
+            && self.editing.as_ref().is_some_and(|e| {
+                e.place != Place::Picker && self.sheet().style(e.pos).format != Format::Text
+            })
+    }
+
     /// Whether pressing a cell now names it in the formula rather than selecting it.
     pub fn can_point(&self) -> bool {
         let Some(e) = &self.editing else { return false };
         let (text, caret) = (&self.input.text, self.caret());
         let head = &text[..caret];
-        if e.place == Place::Picker || !head.starts_with('=') || in_string(head) {
+        if !self.editing_formula() || in_string(head) {
             return false;
         }
         if let Some((start, s)) = &e.pointed
@@ -245,7 +256,7 @@ impl App {
     /// Function names starting with the word at the caret.
     pub fn completions(&self) -> Vec<&'static Function> {
         let (head, tail) = self.input.text.split_at(self.caret());
-        if self.editing.is_none() || !head.starts_with('=') || in_string(head) {
+        if !self.editing_formula() || in_string(head) {
             return Vec::new();
         }
         let word = word_before(head).to_ascii_uppercase();
@@ -271,7 +282,9 @@ impl App {
 
     /// The function whose arguments the caret is among.
     pub fn signature(&self) -> Option<&'static Function> {
-        self.editing.as_ref()?;
+        if !self.editing_formula() {
+            return None;
+        }
         let head = self.input.text.get(..self.caret())?.strip_prefix('=')?;
         let mut open: Vec<Option<String>> = Vec::new();
         let mut last = None;
@@ -311,6 +324,7 @@ impl App {
         }
         let options = self.completions();
         let can_point = self.can_point();
+        let formula = self.editing_formula();
         let Some(e) = &mut self.editing else {
             return false;
         };
@@ -332,7 +346,7 @@ impl App {
             Key::Down if !options.is_empty() => e.pick = (pick + 1) % options.len(),
             Key::Up if !options.is_empty() => e.pick = (pick + options.len() - 1) % options.len(),
             Key::Function(2) => e.fresh = !e.fresh,
-            Key::Function(4) => self.cycle_absolute(),
+            Key::Function(4) if formula => self.cycle_absolute(),
             _ if arrow.is_some()
                 && e.fresh
                 && e.place == Place::Cell
@@ -347,7 +361,7 @@ impl App {
                     let to = grid::step(sheet, b, step);
                     self.point_at(if ev.mods.shift && continuing { a } else { to }, to, tx);
                     grid::reveal(self, to, tx);
-                } else if self.input.text.starts_with('=') {
+                } else if formula {
                     return false;
                 } else {
                     self.commit(tx);
