@@ -17,6 +17,9 @@ use crate::store::Doc;
 use crate::swipe;
 use crate::theme::{PACE, Theme, font, icons, text_width, theme};
 
+mod colors;
+pub(crate) mod filter;
+
 pub const BAR_H: f32 = 52.0;
 const SIDEBAR_W: f32 = 248.0;
 const LIST_PAD: f32 = 10.0;
@@ -105,16 +108,34 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .w_full()
                 .h_full()
                 .hover_passes_below()
-                .on_press(|s: &mut App| s.popover = None),
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if s.popover == Some(Popover::Filter) {
+                        s.filter = None;
+                        tx.blur();
+                    }
+                    colors::dismiss(s, tx);
+                }),
         );
         root = root.child(match p {
+            Popover::Filter => filter::panel_view(app, &t, &kit),
             #[cfg(unix)]
             Popover::Agents => agents(app, &t, hair, cx),
             #[cfg(not(target_arch = "wasm32"))]
             Popover::Sync(i) => sync_panel(app, &t, i),
-            Popover::TextColor | Popover::Fill => palette(app, &t, p),
+            Popover::Conditional { comparison, .. } => colors::conditional(app, &t, p, comparison),
+            Popover::TextColor | Popover::Fill | Popover::FormulaColor { .. } => {
+                palette(app, &t, p)
+            }
         });
-        if app.more_colors && matches!(p, Popover::TextColor | Popover::Fill) {
+        if app.more_colors
+            && matches!(
+                p,
+                Popover::TextColor
+                    | Popover::Fill
+                    | Popover::FormulaColor { .. }
+                    | Popover::Conditional { .. }
+            )
+        {
             root = root.child(tailwind(app, &t, p));
         }
     }
@@ -1259,6 +1280,30 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
                         |_: &mut App, tx: &mut Tx| open_menu(tx, actions::total_menu(), "total"),
                     ),
                 )
+                .children((app.viewport[2] >= 600.0).then(|| {
+                    let frozen = app.sheet().frozen > 0;
+                    let label = if frozen {
+                        "Unfreeze Columns"
+                    } else {
+                        "Freeze First Column"
+                    };
+                    row()
+                        .gap(2.0)
+                        .child(
+                            icon_button(
+                                t,
+                                "filter",
+                                "Filter Column",
+                                &icons::FILTER,
+                                !app.sheet().filters.is_empty(),
+                            )
+                            .on_press(command("filter")),
+                        )
+                        .child(
+                            icon_button(t, "freeze", label, &icons::FREEZE, frozen)
+                                .on_press(command("freeze")),
+                        )
+                }))
                 .child(
                     icon_button(t, "more", "More", &icons::MORE, false).on_press(
                         |s: &mut App, tx: &mut Tx| open_menu(tx, actions::more_menu(s), "more"),
@@ -1271,11 +1316,12 @@ fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
     let sel = app.sel();
     let r = sel.rect();
     let sheet = app.sheet();
+    let all_rows = app.rows.count(r) == app.rows.len();
     let name = if r.is_single() {
         sel.active.to_string()
-    } else if r.rows() == sheet.rows() && r.cols() == sheet.cols() {
+    } else if all_rows && r.cols() == sheet.cols() {
         "All".into()
-    } else if r.rows() == sheet.rows() {
+    } else if all_rows {
         format!(
             "{}:{}",
             crate::engine::col_name(r.min.col),
@@ -1288,6 +1334,11 @@ fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
     };
     let style = font(13.0, 400.0);
     let editing_here = app.editing.as_ref().is_some_and(|e| e.place == Place::Bar);
+    let shown = if app.editing.is_some() && !app.picking() {
+        app.input.text.as_str()
+    } else {
+        sheet.input(sel.active)
+    };
     let input = if editing_here {
         text_input(&app.input, style)
             .key(Place::Bar.key())
@@ -1300,18 +1351,20 @@ fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
             .on_edit(|s: &mut App| &mut s.input)
             .on_input_key(App::edit_key)
     } else {
-        let shown = if app.editing.is_some() && !app.picking() {
-            app.input.text.clone()
-        } else {
-            sheet.input(sel.active).to_string()
-        };
-        text(shown)
+        text(shown.to_string())
             .key("bar")
             .label("Formula")
             .color(t.text)
             .font(style)
             .align_y(Align::Center)
-            .truncate_fade()
+    };
+    let input = colors::formula(app, t, refs, shown, input);
+    let input = if editing_here {
+        input
+    } else {
+        // Inline links handle their own glyphs. The rest of the bar edits the formula.
+        col()
+            .child(input.w_full())
             .cursor(rune::Cursor::Text)
             .on_press(|s: &mut App, tx: &mut Tx| {
                 if let Some(e) = &mut s.editing
@@ -1339,7 +1392,7 @@ fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
     };
     let mut bar = row()
         .w_full()
-        .h(32.0)
+        .min_h(32.0)
         .items_center()
         .child(
             text(name)
@@ -1352,7 +1405,7 @@ fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
                 .truncate(),
         )
         .child(el().w(hair).h(16.0).fill(t.edge))
-        .child(refs.highlight(input).grow(1.0).min_w(0.0).h_full().px(10.0));
+        .child(input.grow(1.0).min_w(0.0).px(10.0));
     if let Some((message, color)) = issue {
         bar = bar.child(
             text(message)
@@ -1389,10 +1442,41 @@ fn panel(t: &Theme) -> El {
 /// What the selected numbers come to.
 fn summary(app: &App, t: &Theme) -> Option<El> {
     let r = app.sel().rect();
-    if r.is_single() || app.editing.is_some() {
+    if app.editing.is_some() {
         return None;
     }
-    let s = app.calc.summary(r);
+    if r.is_single() && !app.sheet().filters.is_empty() {
+        let start = u32::from(app.sheet().header);
+        let end = app.sheet().used().1;
+        let shown = app.rows.index(end).saturating_sub(start);
+        let total = app.rows.data_count;
+        return Some(
+            panel(t)
+                .key("clear-filters")
+                .role("button")
+                .label("Show All Rows")
+                .help("Show All Rows")
+                .anchored(grid::SCROLLER, Side::Bottom, Align::End, -46.0)
+                .mr(18.0)
+                .h(32.0)
+                .px(12.0)
+                .gap(6.0)
+                .items_center()
+                .radius(16.0)
+                .child(icon(&icons::FILTER, 16.0).color(t.accent))
+                .child(
+                    text(format!("{shown} of {total} rows"))
+                        .font(font(12.0, 500.0))
+                        .color(t.text),
+                )
+                .child(icon(&icons::CLOSE, 14.0).color(t.muted))
+                .on_press(command("clear-filters")),
+        );
+    }
+    if r.is_single() {
+        return None;
+    }
+    let s = app.calc.summary_where(r, |row| app.rows.visible(row));
     if s.filled < 2 {
         return None;
     }
@@ -1442,7 +1526,7 @@ fn suggestions(t: &Theme, anchor: &str, width: f32, rows: El) -> El {
         .child(rows.w(width).padding(5.0))
 }
 
-fn suggestion(t: &Theme, name: &str, on: bool, help: Option<&str>) -> El {
+fn suggestion(t: &Theme, name: &str, on: bool, help: Option<&str>, tint: Option<Tint>) -> El {
     let ink = if on { t.on_accent } else { t.text };
     let title = text(name.to_owned()).font(font(12.0, 600.0)).color(ink);
     let mut e = row()
@@ -1454,6 +1538,14 @@ fn suggestion(t: &Theme, name: &str, on: bool, help: Option<&str>) -> El {
         .gap(12.0)
         .items_center()
         .radius(6.0);
+    if let Some(tint) = tint {
+        e = e.gap(8.0).child(
+            el().size(10.0, 10.0)
+                .radius(5.0)
+                .fill(t.ink(tint))
+                .border(1.0, if on { t.on_accent } else { t.text.alpha(0.14) }),
+        );
+    }
     if let Some(help) = help {
         e = e.child(title).child(
             text(help.to_owned())
@@ -1507,7 +1599,7 @@ fn assist(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
     }
     let pick = e.pick.min(options.len() - 1);
     let rows = options.into_iter().enumerate().map(|(i, f)| {
-        suggestion(t, f.name, i == pick, Some(f.help))
+        suggestion(t, f.name, i == pick, Some(f.help), None)
             .key(format!("fn-{}", f.name))
             .on_press(move |s: &mut App, tx: &mut Tx| s.complete(f, tx))
     });
@@ -1527,7 +1619,10 @@ fn picker(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
         .items
         .iter()
         .take(50)
-        .map(|item| text_width(&item.label(), true) + 52.0)
+        .enumerate()
+        .map(|(i, item)| {
+            text_width(&item.label(), true) + if list.tint(i).is_some() { 70.0 } else { 52.0 }
+        })
         .fold(app.sheet().width(e.pos.col), f32::max)
         .clamp(180.0, 340.0);
     let body = if count == 0 {
@@ -1545,6 +1640,7 @@ fn picker(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
                 .color(t.muted),
         )
     } else {
+        let pos = e.pos;
         let items = list.items.clone();
         let selected = list.selected;
         let pick = e.pick;
@@ -1559,13 +1655,15 @@ fn picker(app: &App, t: &Theme, kit: &Kit) -> Option<El> {
                 count,
                 SUGGESTION_H,
                 move |_: &App, i| format!("select-option-{}", keys[i]).into(),
-                move |_: &App, i| {
+                move |app: &App, i| {
                     let index = options[i];
+                    let tint = app.calc.choices(pos).and_then(|list| list.tint(index));
                     let label = items[index].label();
-                    let mut row = suggestion(&theme, &label, i == pick, None)
+                    let mut row = suggestion(&theme, &label, i == pick, None, tint)
                         .focus_selected(Some(index) == selected)
                         .on_press(move |s: &mut App, tx: &mut Tx| s.pick_choice(index, tx));
-                    if text_width(&label, true) + 52.0 > width {
+                    if text_width(&label, true) + (if tint.is_some() { 70.0 } else { 52.0 }) > width
+                    {
                         row = row.help(label);
                     }
                     if Some(index) == selected {
@@ -1772,18 +1870,40 @@ fn agents(app: &App, t: &Theme, hair: f32, cx: &Cx<App>) -> El {
     }
 }
 
-/// The active cell's colour of the kind a popover changes.
+/// The colour the open palette is changing.
 fn chosen(app: &App, p: Popover) -> Option<Tint> {
-    let style = app.style();
-    if p == Popover::Fill {
-        style.fill
-    } else {
-        style.color
+    match p {
+        Popover::FormulaColor { tint, .. } | Popover::Conditional { tint, .. } => Some(tint),
+        Popover::Fill => app.style().fill,
+        _ => app.style().color,
     }
 }
 
 fn palette(app: &App, t: &Theme, p: Popover) -> El {
+    let panel = panel(t)
+        .key("palette")
+        .child(swatches(app, t, p).padding(12.0));
+    if let Popover::FormulaColor { anchor, .. } = p {
+        return panel
+            .role("dialog")
+            .label("Formula Color")
+            .anchored_rect(anchor, Side::Bottom, Align::Center, 6.0)
+            .modal_tx(true, colors::dismiss);
+    }
     let fill = p == Popover::Fill;
+    panel
+        .label(if fill { "Fill Color" } else { "Text Color" })
+        .anchored(
+            if fill { "fill-color" } else { "text-color" },
+            Side::Bottom,
+            Align::Center,
+            8.0,
+        )
+        .on_escape(|s: &mut App, _| s.popover = None)
+}
+
+fn swatches(app: &App, t: &Theme, p: Popover) -> El {
+    let fill = p != Popover::TextColor;
     let now = chosen(app, p);
     let dot = |tint: Option<Tint>| {
         let (name, face, ink) = match tint {
@@ -1810,6 +1930,8 @@ fn palette(app: &App, t: &Theme, p: Popover) -> El {
             .help(name)
             .checked(now == tint)
             .focusable(true)
+            .press_on_return()
+            .focus_selected(now == tint)
             .size(28.0, 28.0)
             .center()
             .radius(14.0)
@@ -1817,44 +1939,58 @@ fn palette(app: &App, t: &Theme, p: Popover) -> El {
             .border(if now == tint { 2.0 } else { 1.0 }, ring)
             .press_scale(0.92)
             .child(mark)
-            .on_press(move |s: &mut App, tx: &mut Tx| s.tint(fill, tint, tx))
+            .on_press(move |s: &mut App, tx: &mut Tx| colors::pick(s, p, tint, tx))
     };
-    let all: Vec<Option<Tint>> = std::iter::once(None).chain(Tint::ALL.map(Some)).collect();
-    let rows = all
-        .chunks(5)
-        .map(|r| row().gap(8.0).children(r.iter().map(|c| dot(*c))));
-    let more = row()
-        .key("more-colors")
-        .role("button")
-        .label("More Colors")
-        .focusable(true)
-        .w_full()
-        .h(26.0)
-        .pl(8.0)
-        .pr(5.0)
-        .items_center()
-        .radius(6.0)
-        .hover(t.hover)
-        .child(text("More").font(font(13.0, 400.0)).color(t.text).grow(1.0))
-        .child(icon(&icons::CHEVRON, 14.0).color(t.muted))
+    let more = button(t, "more-colors", "More Colors")
+        .press_on_return()
         .on_hover_change(|s: &mut App, over, _| s.more_colors |= over)
-        .on_press(|s: &mut App| s.more_colors = true);
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            s.more_colors = true;
+            if tx.by_keys() {
+                tx.focus("tint-White", true);
+            }
+        });
     let more = if app.more_colors {
         more.fill(t.hover)
     } else {
         more
     };
-    panel(t)
-        .key("palette")
-        .label(if fill { "Fill Color" } else { "Text Color" })
-        .anchored(
-            if fill { "fill-color" } else { "text-color" },
-            Side::Bottom,
-            Align::Center,
-            8.0,
+    let grid = col().gap(8.0).focus_group().tab_always(true);
+    let dots = |colors: &[Tint]| {
+        row()
+            .gap(8.0)
+            .children(colors.iter().map(|c| dot(Some(*c))))
+    };
+    // Formula and rule colours are required. The More button takes the spare spot.
+    if matches!(
+        p,
+        Popover::FormulaColor { .. } | Popover::Conditional { .. }
+    ) {
+        let more = if let Some(tint) = now.filter(|c| c.fixed().is_some()) {
+            more.fill(t.fill(tint))
+                .label(format!("More Colors, {} selected", tint.name()))
+                .focus_selected(true)
+                .radius(14.0)
+                .border(2.0, t.accent)
+                .child(icon(&icons::MORE, 18.0).color(t.text_on(now)))
+        } else {
+            more.child(icon(&icons::MORE, 18.0).color(t.muted))
+        };
+        return grid
+            .child(dots(&Tint::ALL[..5]))
+            .child(dots(&Tint::ALL[5..]).child(more));
+    }
+    let first = row().gap(8.0).child(dot(None));
+    grid.child(first.children(Tint::ALL[..4].iter().map(|c| dot(Some(*c)))))
+        .child(dots(&Tint::ALL[4..]))
+        .child(
+            more.w_full()
+                .h(26.0)
+                .pl(8.0)
+                .pr(5.0)
+                .child(text("More").font(font(13.0, 400.0)).color(t.text).grow(1.0))
+                .child(icon(&icons::CHEVRON, 14.0).color(t.muted)),
         )
-        .on_escape(|s: &mut App, _| s.popover = None)
-        .child(col().padding(12.0).gap(8.0).children(rows).child(more))
 }
 
 /// Every Tailwind colour: a column for each hue, light to dark, named as the pointer moves.
@@ -1867,6 +2003,9 @@ fn tailwind(app: &App, t: &Theme, p: Popover) -> El {
             .key(format!("tint-{}", tint.name()))
             .role("button")
             .label(tint.name())
+            .focusable(true)
+            .press_on_return()
+            .focus_selected(now == Some(tint))
             .checked(now == Some(tint))
             .size(SIZE, SIZE)
             .fill(t.fill(tint))
@@ -1877,7 +2016,7 @@ fn tailwind(app: &App, t: &Theme, p: Popover) -> El {
                     s.over_color = None;
                 }
             })
-            .on_press(move |s: &mut App, tx: &mut Tx| s.tint(p == Popover::Fill, Some(tint), tx));
+            .on_press(move |s: &mut App, tx: &mut Tx| colors::pick(s, p, Some(tint), tx));
         if on {
             e.border(2.0, t.text_on(Some(tint)))
         } else {
@@ -1894,8 +2033,19 @@ fn tailwind(app: &App, t: &Theme, p: Popover) -> El {
     panel(t)
         .key("tailwind")
         .label("Tailwind Colors")
-        .anchored("palette", Side::Bottom, Align::Center, 6.0)
-        .on_escape(|s: &mut App, _| s.popover = None)
+        .focus_group()
+        .tab_always(true)
+        .anchored(
+            "palette",
+            if matches!(p, Popover::Conditional { .. }) {
+                Side::Right
+            } else {
+                Side::Bottom
+            },
+            Align::Center,
+            6.0,
+        )
+        .on_escape(colors::dismiss)
         .instant_changes()
         .child(
             col()

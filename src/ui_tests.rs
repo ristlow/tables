@@ -1017,11 +1017,140 @@ mod agent {
     use serde_json::json;
 
     use super::*;
+    use crate::engine::Rect;
 
     fn blank_table() -> (Window, String) {
         let w = Window::blank();
         let id = w.rt.state.doc().id.clone();
         (w, id)
+    }
+
+    #[test]
+    fn controls_survive_edits_undo_and_save_without_changing_their_types() {
+        let (mut w, id) = blank_table();
+        let options = r#"=SELECT(COLOR("Print","Blue"),COLOR("Post","Orange"))"#;
+        let choice = |name| json!({"formula":options, "choice":name});
+        let write = |rows| json!({"table":id, "start":"A1", "rows":rows});
+        w.agent(
+            "write_cells",
+            write(json!([
+                [choice("Print"), {"formula":"=CHECKBOX()", "choice":true}, 112,
+                    "=COLOR(BAR(C1,100),IF(C1>100,\"Red\",\"Green\"))"],
+                [choice("Post"), "=CHECKBOX()", "=COUNTIF(B1:B2,TRUE)", "=D1*100"]
+            ])),
+        )
+        .unwrap();
+        w.agent(
+            "format_cells",
+            json!({"table":id,"range":"C1:C2","condition":{
+                "comparison":"Greater","value":100,"tint":"Red"
+            }}),
+        )
+        .unwrap();
+        let read = w
+            .agent("read_table", json!({"table":id,"styles":true}))
+            .unwrap();
+        assert_eq!(read["option_colors"]["A1:A2"], json!(["Blue", "Orange"]));
+        assert_eq!(
+            read["computed_colors"],
+            json!({"A1":"Blue","A2":"Orange","C1":"Red","D1":"Red"})
+        );
+        assert_eq!(read["rows"][0], json!(["Print", "TRUE", "112", "112%"]));
+        assert_eq!(w.shown("D2"), "112");
+        w.click("check-B2");
+        assert_eq!(w.shown("C2"), "2");
+        w.keys(" ");
+        assert_eq!(w.shown("C2"), "1");
+        w.cmd('z');
+        assert_eq!(w.input("B2"), "=CHECKBOX()");
+        assert_eq!(w.shown("C2"), "2");
+        let err = w
+            .agent("write_cells", write(json!([["Post", "maybe"]])))
+            .unwrap_err();
+        assert!(err.contains("checkbox") && err.contains("B1"));
+        assert_eq!(w.shown("A1"), "Print");
+        w.agent("write_cells", write(json!([[null, ""]]))).unwrap();
+        assert_eq!(w.shown("B1"), "FALSE");
+        w.agent(
+            "update_table",
+            json!({"table":id, "frozen_columns":1, "filters":{"B":true}}),
+        )
+        .unwrap();
+        let saved = store::Saved::of(w.rt.state.doc()).json();
+        assert_eq!(
+            store::Saved::parse(&saved).unwrap().sheet(),
+            *w.rt.state.sheet()
+        );
+    }
+
+    #[test]
+    fn filtering_preserves_addresses_and_only_edits_the_visible_rows() {
+        let (mut w, id) = blank_table();
+        w.agent(
+            "write_cells",
+            json!({"table":id,"start":"A1","rows":[
+                ["Task","Group","Cost"], ["Type","Print",4], ["Ship","Post",7], ["Edit","Print",2],
+                ["Total", null, "=SUM(C2:C4)"]
+            ]}),
+        )
+        .unwrap();
+        w.agent("update_table", json!({"table":id, "header":true}))
+            .unwrap();
+        w.rt.window_focus(true);
+        w.click("filter-1");
+        w.rt.update(|_, tx| assert_eq!(tx.focused(), Some("filter-search")));
+        w.keys("print\n");
+        assert_eq!(w.rt.state.rows.at(2), 3);
+        assert!(w.rt.find("row-2").is_none());
+        let shot = w.agent("screenshot_table", json!({"table":id})).unwrap();
+        assert_eq!(shot["visible_rows"], json!([1, 2, 4]));
+        let read = w.agent("read_table", json!({"table":id})).unwrap();
+        assert_eq!(read["hidden_rows"], json!([3, 5]));
+        assert_eq!(w.rt.state.rows.data_count, 3);
+        w.rt.update(|s, _| s.select(pos("C2"), pos("C4")));
+        w.rt.update(|s, tx| {
+            s.command("sum", tx);
+        });
+        assert_eq!(w.shown("C5"), "13");
+        assert_eq!(w.shown("C6"), "6");
+        // Sorting the range or filtering again must leave both summaries out.
+        let sheet = w.rt.state.sheet();
+        assert_eq!(sheet.data_rows(), 1..4);
+        assert_eq!(
+            sheet
+                .sort_within(Rect::new(pos("A1"), pos("C6")))
+                .unwrap()
+                .max,
+            pos("C4")
+        );
+        w.cmd('z');
+        w.cmd('c');
+        assert_eq!(w.rt.state.clip.as_ref().unwrap().text.trim(), "4\n2");
+        w.rt.update(|s, tx| s.paste("20\n30", tx));
+        assert_eq!(
+            (w.input("C2"), w.input("C3"), w.input("C4")),
+            ("20", "7", "30")
+        );
+        w.cmd('d');
+        assert_eq!((w.input("C3"), w.input("C4")), ("7", "20"));
+        w.press(Key::Delete, Mods::NONE);
+        assert_eq!((w.input("C2"), w.input("C3"), w.input("C4")), ("", "7", ""));
+        w.cmd('z');
+        w.rt.update(|s, _| s.select(pos("C2"), pos("C2")));
+        w.frames(3);
+        w.click("clear-filters");
+        assert!(w.rt.find("row-2").is_some());
+        w.cmd('z');
+        assert!(w.rt.find("row-2").is_none());
+        w.click("freeze");
+        assert_eq!(w.rt.state.sheet().frozen, 1);
+        // Without a header, the first visible cell in a whole column can be below row 1.
+        w.rt.update(|s, tx| {
+            s.command("header", tx);
+            s.select(pos("A1"), Pos::new(0, s.sheet().rows() - 1));
+        });
+        w.cmd('c');
+        assert_eq!(w.rt.state.clip.as_ref().unwrap().rows, [1, 3]);
     }
 
     #[test]

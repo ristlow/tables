@@ -247,6 +247,167 @@ fn loan_functions_match_published_figures() {
 }
 
 #[test]
+fn checkboxes_keep_independent_boolean_picks_when_copied_and_sorted() {
+    use choices::Choice;
+    use sheet::Picks;
+
+    let mut s = sheet(&[("A1", "=CHECKBOX()"), ("B1", "=COUNTIF(A1:A3,TRUE)")]);
+    let p = pos("A1");
+    assert_eq!(calc(&s).checkbox(p), Some(false));
+    let mut picks = Picks::default();
+    picks.enter(&mut s, p, "true");
+    assert!(picks.apply(&mut s, now()).is_ok());
+    s.fill(rect("A1"), rect("A1:A2"));
+    s.put(pos("A3"), s.cell(p).unwrap().clone());
+    let mut picks = Picks::default();
+    picks.pick(&mut s, pos("A2"), Choice::Bool(false));
+    picks.enter(&mut s, pos("A3"), "");
+    assert!(picks.apply(&mut s, now()).is_ok());
+    assert_eq!(shown(&s, "B1"), "1");
+    assert_eq!(calc(&s).value(p), Value::Bool(true));
+    s.sort(&calc(&s).sort_order(rect("A1:A3"), 0, false));
+    let last = pos("A3");
+    assert_eq!(calc(&s).checkbox(last), Some(true));
+    let mut picks = Picks::default();
+    picks.enter(&mut s, last, "1");
+    assert!(matches!(picks.apply(&mut s, now()), Err((_, _, None))));
+    assert!(s.cell(last).unwrap().is_checkbox());
+    s.enter(last, "=SELECT(TRUE,FALSE)");
+    assert_eq!(calc(&s).value(last), Value::Empty);
+    s.choose(last, Some(&Choice::Bool(true)));
+    s.enter(last, "=CHECKBOX()");
+    assert_eq!(calc(&s).checkbox(last), Some(false));
+    check(&[
+        ("=IF(FALSE,CHECKBOX(),1)", "#VALUE!"),
+        ("=CHECKBOX(1)", "#VALUE!"),
+    ]);
+}
+
+#[test]
+fn color_and_bar_decorate_only_the_result() {
+    let s = sheet(&[
+        ("A1", "$112"),
+        ("A2", r#"=COLOR(A1,"Blue")"#),
+        (
+            "B1",
+            r##"=IFERROR(1/0,COLOR(BAR(A2,100),IF(A2>100,"#fe7200","Green")))"##,
+        ),
+        ("B2", "=B1*100"),
+        ("B3", "=IF(TRUE,0,A1)"),
+        (
+            "C1",
+            r#"=IFS(TRUE,SWITCH(2,2,CHOOSE(1,COLOR(BAR(3,2),"Pink"))))"#,
+        ),
+    ]);
+    let c = calc(&s);
+    assert_eq!(c.display(&s, pos("A2")), "$112.00");
+    assert_eq!(c.tint(pos("A2")), Some(Tint::Blue));
+    assert_eq!(c.bar(pos("B1")), Some(1.12));
+    assert_eq!(c.display(&s, pos("B1")), "112%");
+    assert_eq!(c.tint(pos("B1")).and_then(Tint::fixed), Some(0xfe7200));
+    assert_eq!(c.display(&s, pos("B2")), "112");
+    assert_eq!(c.tint(pos("B2")), None);
+    assert_eq!(c.bar(pos("B2")), None);
+    assert_eq!(c.display(&s, pos("B3")), "$0.00");
+    assert_eq!(c.tint(pos("C1")), Some(Tint::Pink));
+    assert_eq!(c.bar(pos("C1")), Some(1.5));
+    check(&[
+        ("=BAR(1,0)", "#DIV/0!"),
+        ("=BAR(1)", "#VALUE!"),
+        (r##"=COLOR(TRUE,"#123")"##, "#VALUE!"),
+        ("=IF(FALSE,BAR(1,2),3)", "3"),
+        (r#"=IF(FALSE,COLOR(BAR(1,2),"Green"),3)"#, "3"),
+    ]);
+}
+
+#[test]
+fn presentation_does_not_evaluate_volatile_branches_twice() {
+    let draws = calc(&sheet(&[
+        ("A1", "=RAND()"),
+        ("A2", "=RAND()"),
+        ("A3", "=RAND()"),
+    ]));
+    let s = sheet(&[
+        (
+            "A1",
+            r#"=IF(RAND()<0.5,COLOR(RAND(),"Red"),COLOR(RAND(),"Blue"))"#,
+        ),
+        ("A2", "=RAND()"),
+    ]);
+    let c = calc(&s);
+    let first = draws.value(pos("A1")).as_num().unwrap();
+    assert_eq!(
+        c.tint(pos("A1")),
+        Some(if first < 0.5 { Tint::Red } else { Tint::Blue })
+    );
+    assert_eq!(c.value(pos("A1")), draws.value(pos("A2")));
+    assert_eq!(c.value(pos("A2")), draws.value(pos("A3")));
+}
+
+#[test]
+fn select_shares_colored_options_and_keeps_each_first_tint() {
+    let mut s = sheet(&[
+        ("A1", "Tea"),
+        ("A2", r#"=COLOR("Coffee","Green")"#),
+        ("A3", "Milk"),
+        (
+            "B1",
+            r#"=SELECT(COLOR("Juice",IF($A$1="Tea","Blue","Red")),$A$1:$A$3,COLOR("Tea","Red"))"#,
+        ),
+    ]);
+    s.restyle(rect("A1"), |st| st.fill = Some(Tint::Yellow));
+    s.restyle(rect("A3"), |st| st.color = Some(Tint::Purple));
+    s.fill(rect("B1"), rect("B1:B2"));
+    s.choose(pos("B1"), Some(&"Coffee".into()));
+    let c = calc(&s);
+    let list = c.choices(pos("B1")).unwrap();
+    assert!(std::rc::Rc::ptr_eq(
+        &list.items,
+        &c.choices(pos("B2")).unwrap().items
+    ));
+    assert_eq!(list.items.len(), 4);
+    assert_eq!(
+        [0, 1, 2, 3].map(|i| list.tint(i).unwrap()),
+        [Tint::Blue, Tint::Yellow, Tint::Green, Tint::Purple]
+    );
+    assert_eq!(c.tint(pos("B1")), Some(Tint::Green));
+    assert_eq!(c.tint(pos("B2")), None);
+    assert_eq!(c.tint(pos("A1")), None);
+    s.enter(pos("A2"), r#"=COLOR("Coffee","Orange")"#);
+    assert_eq!(calc(&s).tint(pos("B1")), Some(Tint::Orange));
+}
+
+#[test]
+fn conditional_color_overrides_a_formula_only_for_matching_numbers() {
+    use sheet::{Comparison, Condition};
+    let mut s = sheet(&[
+        ("A1", "-1"),
+        ("A2", r#"=COLOR(A1,"Blue")"#),
+        ("A3", "'-1"),
+        ("B1", "=SELECT(A1:A3)"),
+    ]);
+    let rule = Condition {
+        comparison: Comparison::Less,
+        value: 0.0,
+        tint: Tint::Red,
+    };
+    s.restyle(rect("A1:A3"), |st| st.condition = Some(rule));
+    let c = calc(&s);
+    assert_eq!(c.tint(pos("A1")), Some(Tint::Red));
+    assert_eq!(c.tint(pos("A2")), Some(Tint::Red));
+    assert_eq!(c.tint(pos("A3")), None);
+    assert_eq!(c.choices(pos("B1")).unwrap().tint(0), Some(Tint::Red));
+    s.enter(pos("A1"), "1");
+    assert_eq!(calc(&s).tint(pos("A2")), Some(Tint::Blue));
+    let st = s.style(pos("A1"));
+    assert_eq!(
+        serde_json::from_str::<Style>(&serde_json::to_string(&st).unwrap()).unwrap(),
+        st
+    );
+    assert_eq!(serde_json::to_string(&Style::default()).unwrap(), "{}");
+}
+
+#[test]
 fn select_uses_the_chosen_value_and_keeps_a_missing_choice() {
     let mut s = sheet(&[
         ("A1", "Pear"),

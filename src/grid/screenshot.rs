@@ -4,6 +4,7 @@
 use rune::{Cx, El, Env, Runtime, el};
 
 use super::{CellText, GUTTER, HEAD_H, ROW_H, heading};
+use crate::engine::filters::Rows;
 use crate::engine::{Calc, Pos, Rect, Sheet, Tint, col_name};
 use crate::theme::theme;
 
@@ -15,6 +16,7 @@ const HAIR: f32 = 1.0 / SCALE;
 pub struct Screenshot {
     pub range: Rect,
     pub requested: Rect,
+    pub rows: Vec<u32>,
     dark: bool,
     header: bool,
     width: f32,
@@ -25,9 +27,23 @@ pub struct Screenshot {
 
 impl Screenshot {
     /// Take the displayed values now, including the open sheet's current formula results.
-    pub fn new(sheet: &Sheet, calc: &Calc, requested: Rect, dark: bool) -> Self {
+    pub fn new(sheet: &Sheet, calc: &Calc, requested: Rect, dark: bool, filtered: bool) -> Self {
         let mut range = requested;
-        range.max.row = range.max.row.min(range.min.row + ROWS - 1);
+        let visible = if filtered {
+            Rows::new(sheet, calc)
+        } else {
+            Rows::default()
+        };
+        let rows: Vec<_> = visible
+            .range(requested.min.row, requested.max.row + 1)
+            .take(ROWS as usize)
+            .collect();
+        if let Some(&first) = rows.first() {
+            range.min.row = first;
+        }
+        if let Some(&last) = rows.last() {
+            range.max.row = last;
+        }
         let mut width = GUTTER;
         let mut widths = Vec::new();
         let mut fills = Vec::new();
@@ -40,11 +56,11 @@ impl Screenshot {
             range.max.col = col;
             widths.push(w);
             let x = width - GUTTER;
-            let first = Pos::new(col, range.min.row);
-            let last = Pos::new(col, range.max.row);
-            for (&p, cell) in sheet.cells().range(first..=last) {
-                if let Some(tint) = cell.style.fill {
-                    fills.push((x, (p.row - range.min.row) as f32 * ROW_H, w, tint));
+            for (i, &row) in rows.iter().enumerate() {
+                let p = Pos::new(col, row);
+                let Some(cell) = sheet.cell(p) else { continue };
+                if let Some(tint) = super::displayed_style(calc, p, cell.style).fill {
+                    fills.push((x, i as f32 * ROW_H, w, tint));
                 }
                 if !cell.input.is_empty() {
                     texts.push(CellText::new(sheet, calc, None, p, x));
@@ -55,6 +71,7 @@ impl Screenshot {
         Self {
             range,
             requested,
+            rows,
             dark,
             header: sheet.header && range.min.row == 0,
             width,
@@ -85,7 +102,7 @@ impl Screenshot {
 
     /// Run on the agent's thread so rasterizing and encoding don't hold up the window.
     pub fn png(self) -> Result<Vec<u8>, String> {
-        let size = (self.width, HEAD_H + self.range.rows() as f32 * ROW_H);
+        let size = (self.width, HEAD_H + self.rows.len() as f32 * ROW_H);
         let env = Env::new(self.dark, SCALE);
         let mut rt = Runtime::new(self, Self::view, size, env);
         rt.set_font_families(crate::FAMILIES.0, crate::FAMILIES.1);
@@ -97,7 +114,7 @@ impl Screenshot {
     fn view(&self, _: &mut Cx<Self>) -> El {
         let t = theme(self.dark);
         let width = self.width - GUTTER;
-        let height = self.range.rows() as f32 * ROW_H;
+        let height = self.rows.len() as f32 * ROW_H;
         let mut grid = el().key("grid").w_full().h_full().fill(t.header);
         let mut cells = el()
             .absolute(GUTTER, HEAD_H)
@@ -115,8 +132,8 @@ impl Screenshot {
             x += w;
             cells = cells.child(el().absolute(x - HAIR, 0.0).size(HAIR, height).fill(t.line));
         }
-        for row in self.range.min.row..=self.range.max.row {
-            let y = (row - self.range.min.row) as f32 * ROW_H;
+        for (i, &row) in self.rows.iter().enumerate() {
+            let y = i as f32 * ROW_H;
             grid = grid.child(
                 heading(&t, false, (row + 1).to_string())
                     .absolute(0.0, HEAD_H + y)
@@ -136,7 +153,7 @@ impl Screenshot {
             );
         }
         cells = cells.children(self.texts.iter().map(|text| {
-            let y = (text.p.row - self.range.min.row) as f32 * ROW_H;
+            let y = self.rows.partition_point(|&row| row < text.p.row) as f32 * ROW_H;
             text.clone().view(&t, y)
         }));
         grid = grid

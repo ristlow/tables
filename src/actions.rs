@@ -6,6 +6,7 @@ use rune::{Key, KeyEvent, PopupItem, PopupMenu, Tx};
 use crate::app::Popover;
 use crate::app::{App, Clip, now_serial};
 use crate::edit::Place;
+use crate::engine::choices::Choice;
 use crate::engine::sheet::Picks;
 use crate::engine::{
     Cell, Format, HAlign, Pos, Rect, Splice, Style, Tint, Value, col_name, delimited,
@@ -14,19 +15,23 @@ use crate::grid;
 use crate::store::Selection;
 
 impl App {
-    pub fn select(&mut self, active: Pos, far: Pos) {
+    pub fn select(&mut self, mut active: Pos, mut far: Pos) {
+        if !self.sheet().filters.is_empty() {
+            active.row = self.rows.nearest(active.row);
+            far.row = self.rows.nearest(far.row);
+        }
         self.doc_mut().select(Selection { active, far });
         self.popover = None;
+    }
+
+    fn trimmed_selection(&self) -> Rect {
+        self.sheet().trim_from(self.sel().rect(), self.rows.at(0))
     }
 
     /// Moves the active cell, or the selection's far corner when extending.
     pub fn go(&mut self, step: (i32, i32), extend: bool, tx: &mut Tx) {
         let sel = self.sel();
-        let to = grid::step(
-            self.sheet(),
-            if extend { sel.far } else { sel.active },
-            step,
-        );
+        let to = grid::step(self, if extend { sel.far } else { sel.active }, step);
         self.select(if extend { sel.active } else { to }, to);
         self.tab_from = None;
         grid::reveal(self, to, tx);
@@ -38,11 +43,11 @@ impl App {
         let sheet = self.sheet();
         let filled = |p: Pos| !sheet.input(p).is_empty();
         let mut p = if extend { sel.far } else { sel.active };
-        let first = grid::step(sheet, p, step);
+        let first = grid::step(self, p, step);
         let within = filled(p) && filled(first);
         p = first;
         loop {
-            let next = grid::step(sheet, p, step);
+            let next = grid::step(self, p, step);
             if next == p || (within && !filled(next)) || (!within && filled(p)) {
                 break;
             }
@@ -53,19 +58,25 @@ impl App {
     }
 
     /// After Return: down a row, back to where a run of Tabs began.
-    pub fn next_row(&mut self, back: bool, tx: &mut Tx) {
-        let from = self.tab_from.take();
-        if let Some(col) = from.filter(|_| !back) {
-            let row = self.sel().active.row;
-            self.select(Pos::new(col, row), Pos::new(col, row));
+    pub fn next_row(&mut self, mut from: Pos, back: bool, tx: &mut Tx) {
+        if let Some(col) = self.tab_from.take().filter(|_| !back) {
+            from.col = col;
         }
-        self.go((0, if back { -1 } else { 1 }), false, tx);
+        let to = grid::step(self, from, (0, if back { -1 } else { 1 }));
+        self.select(to, to);
+        grid::reveal(self, to, tx);
     }
 
     pub fn next_col(&mut self, back: bool, tx: &mut Tx) {
         let from = self.tab_from.unwrap_or(self.sel().active.col);
         self.go((if back { -1 } else { 1 }, 0), false, tx);
         self.tab_from = Some(from);
+    }
+
+    pub fn toggle_checkbox(&mut self, p: Pos, tx: &mut Tx) {
+        if let Some(checked) = self.calc.checkbox(p) {
+            self.change(tx, |s| s.choose(p, Some(&Choice::Bool(!checked))));
+        }
     }
 
     /// Keys no text field took.
@@ -113,6 +124,20 @@ impl App {
             return false;
         }
         let p = self.sel().active;
+        if self.sel().rect().is_single() && self.calc.checkbox(p).is_some() && !cmd && !ev.mods.ctrl
+        {
+            match &ev.key {
+                Key::Text(s) if s == " " => {
+                    self.toggle_checkbox(p, tx);
+                    return true;
+                }
+                Key::Backspace | Key::Delete if self.calc.checkbox(p) == Some(true) => {
+                    self.change(tx, |s| s.choose(p, None));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if self.sel().rect().is_single() && self.calc.choices(p).is_some() && !cmd && !ev.mods.ctrl
         {
             match &ev.key {
@@ -229,12 +254,19 @@ impl App {
             at,
             count,
         };
-        let (w, h) = (i64::from(r.cols()), i64::from(r.rows()));
+        let (w, h) = (i64::from(r.cols()), i64::from(self.rows.count(r)));
         match id {
             "copy" | "cut" => self.copy(id == "cut", tx),
             "paste" => tx.request_paste(),
-            "clear" => self.change(tx, |s| s.clear(r)),
-            "clear-style" => self.change(tx, |s| s.restyle(r, |st| *st = Style::default())),
+            "clear" => {
+                let blocks = self.rows.blocks(r);
+                self.change(tx, |s| {
+                    for block in blocks {
+                        s.clear(block);
+                    }
+                });
+            }
+            "clear-style" => self.restyle(tx, |st| *st = Style::default()),
             "select-all" => {
                 let last = Pos::new(self.sheet().cols() - 1, self.sheet().rows() - 1);
                 self.select(Pos::new(0, 0), last);
@@ -258,12 +290,18 @@ impl App {
             "text" => self.format(Format::Text, tx),
             "more-decimals" => self.decimals(1, tx),
             "fewer-decimals" => self.decimals(-1, tx),
+            "conditional" => self.edit_condition(tx),
             "row-above" => self.change(tx, |s| s.splice(rows(r.min.row, h))),
             "row-below" => self.change(tx, |s| s.splice(rows(r.max.row + 1, h))),
             "col-left" => self.change(tx, |s| s.splice(cols(r.min.col, w))),
             "col-right" => self.change(tx, |s| s.splice(cols(r.max.col + 1, w))),
             "delete-rows" => {
-                self.change(tx, |s| s.splice(rows(r.min.row, -h)));
+                let blocks = self.rows.blocks(r);
+                self.change(tx, |s| {
+                    for block in blocks.into_iter().rev() {
+                        s.splice(rows(block.min.row, -i64::from(block.rows())));
+                    }
+                });
                 let active = self.sel().active;
                 self.select(
                     Pos::new(active.col, r.min.row),
@@ -280,6 +318,20 @@ impl App {
             }
             "sort-up" | "sort-down" => self.sort(self.sel().active.col, id == "sort-down", tx),
             "header" => self.change(tx, |s| s.header = !s.header),
+            "freeze" => self.change(tx, |s| s.frozen = u32::from(s.frozen == 0)),
+            "freeze-to" => self.change(tx, |s| s.frozen = (r.max.col + 1).min(s.cols() - 1)),
+            "filter" => {
+                let anchor = if self.viewport[2] >= 600.0 {
+                    "filter"
+                } else {
+                    "more"
+                };
+                self.show_filter(self.sel().active.col, anchor.into(), tx);
+            }
+            "clear-filters" => {
+                self.change(tx, |s| s.filters.clear());
+                grid::reveal(self, self.sel().active, tx);
+            }
             "fill-down" => self.fill_edge(true, tx),
             "fill-right" => self.fill_edge(false, tx),
             "copy-csv" => tx.copy(self.csv()),
@@ -321,8 +373,12 @@ impl App {
     }
 
     pub fn restyle(&mut self, tx: &mut Tx, f: impl Fn(&mut Style)) {
-        let r = self.sel().rect();
-        self.change(tx, |s| s.restyle(r, f));
+        let blocks = self.rows.blocks(self.trimmed_selection());
+        self.change(tx, |s| {
+            for block in blocks {
+                s.restyle(block, &f);
+            }
+        });
     }
 
     fn align(&mut self, a: HAlign, tx: &mut Tx) {
@@ -362,14 +418,14 @@ impl App {
     /// Sorts the selected rows by one of their columns, or the rows around a single cell.
     fn sort(&mut self, col: u32, descending: bool, tx: &mut Tx) {
         let sel = self.sel();
-        let r = self.sheet().trim(sel.rect());
+        let r = self.trimmed_selection();
         let region = if r.rows() > 1 && r.cols() > 1 {
             self.sheet().sort_within(r)
         } else {
             self.sheet().sort_region(Pos::new(col, sel.active.row))
         };
         if let Some(region) = region {
-            let order = self.calc.sort_order(region, col, descending);
+            let order = self.calc.sort_visible(region, col, descending, &self.rows);
             self.change(tx, |s| s.sort(&order));
         }
     }
@@ -380,7 +436,7 @@ impl App {
         let r = self.sel().rect();
         let (src, dst) = if down {
             let top = if r.rows() == 1 {
-                r.min.row.saturating_sub(1)
+                self.rows.at(self.rows.index(r.min.row).saturating_sub(1))
             } else {
                 r.min.row
             };
@@ -395,28 +451,49 @@ impl App {
             let col = |a, b| Rect::new(Pos::new(a, r.min.row), Pos::new(b, r.max.row));
             (col(left, left), col(left, r.max.col))
         };
-        self.change(tx, |s| s.fill(src, dst));
+        self.fill_selection(src, dst, tx);
+    }
+
+    pub fn fill_selection(&mut self, src: Rect, dst: Rect, tx: &mut Tx) {
+        let rows = self.rows.clone();
+        self.change(tx, |s| s.fill_visible(src, dst, &rows));
     }
 
     /// Totals the selection beneath it, or starts a total of the numbers above the active cell.
     fn total(&mut self, id: &str, tx: &mut Tx) {
         let name = id.to_uppercase();
-        let r = self.sheet().trim(self.sel().rect());
-        let numbers = self.calc.summary(r).numbers;
-        if !r.is_single() && numbers > 0 {
-            let row = r.max.row + 1;
-            let cols: Vec<u32> = (r.min.col..=r.max.col)
-                .filter(|c| {
-                    self.calc
-                        .summary(Rect::new(Pos::new(*c, r.min.row), Pos::new(*c, r.max.row)))
-                        .numbers
-                        > 0
-                })
+        let r = self.trimmed_selection();
+        let numbers = |rect| {
+            self.calc
+                .summary_where(rect, |row| self.rows.visible(row))
+                .numbers
+        };
+        if !r.is_single() && numbers(r) > 0 {
+            let blocks = self.rows.blocks(r);
+            let col_range =
+                |col, r: Rect| Rect::new(Pos::new(col, r.min.row), Pos::new(col, r.max.row));
+            let cols: Vec<_> = (r.min.col..=r.max.col)
+                .filter(|&c| numbers(col_range(c, r)) > 0)
                 .collect();
+            // The very next row may be hidden or a closing total. Append beyond
+            // the data and reveal the new formulas as part of the same undo step.
+            let row = if self.sheet().filters.is_empty() {
+                r.max.row + 1
+            } else {
+                self.sheet().used().1.max(r.max.row + 1)
+            };
+            if row >= crate::engine::refs::MAX_ROWS {
+                return;
+            }
             self.change(tx, |s| {
-                for col in &cols {
-                    let above = Rect::new(Pos::new(*col, r.min.row), Pos::new(*col, r.max.row));
-                    s.enter(Pos::new(*col, row), &format!("={name}({above})"));
+                s.filters.clear();
+                for &col in &cols {
+                    let above = blocks
+                        .iter()
+                        .map(|&block| col_range(col, block).to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    s.enter(Pos::new(col, row), &format!("={name}({above})"));
                 }
             });
             let to = Pos::new(cols[0], row);
@@ -432,6 +509,13 @@ impl App {
         }
         if top < at.row {
             let above = Rect::new(Pos::new(at.col, top), Pos::new(at.col, at.row - 1));
+            let above = self
+                .rows
+                .blocks(above)
+                .iter()
+                .map(Rect::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             self.begin_edit(Place::Cell, Some(&format!("={name}({above})")), tx);
         } else {
             self.begin_edit(Place::Cell, Some(&format!("={name}(")), tx);
@@ -439,15 +523,20 @@ impl App {
     }
 
     fn copy(&mut self, cut: bool, tx: &mut Tx) {
-        let rect = self.sheet().trim(self.sel().rect());
-        let rows = (rect.min.row..=rect.max.row).map(|r| {
+        let rect = self.trimmed_selection();
+        let source: Vec<u32> = self.rows.range(rect.min.row, rect.max.row + 1).collect();
+        if source.is_empty() {
+            return;
+        }
+        let rows = source.iter().map(|&r| {
             (rect.min.col..=rect.max.col)
                 .map(|c| self.calc.display(self.sheet(), Pos::new(c, r)))
                 .collect()
         });
         let text = delimited::write(rows, '\t');
-        let cells = rect
+        let cells = source
             .iter()
+            .flat_map(|&r| (rect.min.col..=rect.max.col).map(move |c| Pos::new(c, r)))
             .map(|p| self.sheet().cell(p).cloned().unwrap_or_default())
             .collect();
         tx.copy(text.clone());
@@ -455,6 +544,7 @@ impl App {
             text,
             doc: self.doc().id.clone(),
             rect,
+            rows: source,
             cells,
             cut,
         });
@@ -474,25 +564,34 @@ impl App {
         // Check the whole paste before clearing a cut or changing any cells.
         let mut sheet = self.sheet().clone();
         let mut picks = Picks::default();
+        let start = self.rows.index(at.min.row);
+        let row_at = |offset| self.rows.at(start + offset);
         let landed = if let Some(c) = clip {
-            let (w, h) = (c.rect.cols(), c.rect.rows());
+            let (w, h) = (c.rect.cols(), c.rows.len() as u32);
             // A copy repeats to fill a selection that is a multiple of its size.
-            let dst = self.sheet().trim(at);
-            let tiles = !c.cut && dst.cols().is_multiple_of(w) && dst.rows().is_multiple_of(h);
+            let dst = self.trimmed_selection();
+            let height = self.rows.count(dst);
+            let tiles =
+                !c.cut && height > 0 && dst.cols().is_multiple_of(w) && height.is_multiple_of(h);
             let max = if tiles {
                 dst.max
             } else {
-                Pos::new(at.min.col + w - 1, at.min.row + h - 1)
+                Pos::new(at.min.col + w - 1, row_at(h - 1))
             };
             let dst = Rect::new(at.min, max);
             let (cells, cut, src) = (&c.cells, c.cut && c.doc == self.doc().id, c.rect);
             if cut {
-                for p in src.iter() {
-                    sheet.put(p, Cell::default());
+                for &row in &c.rows {
+                    for col in src.min.col..=src.max.col {
+                        sheet.put(Pos::new(col, row), Cell::default());
+                    }
                 }
             }
-            for p in dst.iter() {
-                let (dc, dr) = ((p.col - dst.min.col) % w, (p.row - dst.min.row) % h);
+            for p in dst.iter().filter(|p| self.rows.visible(p.row)) {
+                let (dc, dr) = (
+                    (p.col - dst.min.col) % w,
+                    (self.rows.index(p.row) - start) % h,
+                );
                 let mut cell = cells[(dr * w + dc) as usize].clone();
                 if !cell.is_formula() && picks.pick(&mut sheet, p, cell.input.as_ref()) {
                     continue;
@@ -500,7 +599,7 @@ impl App {
                 if cell.is_formula() && !cut {
                     let (dcol, drow) = (
                         i64::from(p.col) - i64::from(src.min.col + dc),
-                        i64::from(p.row) - i64::from(src.min.row + dr),
+                        i64::from(p.row) - i64::from(c.rows[dr as usize]),
                     );
                     cell.input = crate::engine::parse::shift_input(&cell.input, dcol, drow).into();
                 }
@@ -513,29 +612,47 @@ impl App {
             // One copied value fills the whole selection.
             let single = rows.len() == 1 && w == 1;
             let dst = if single {
-                self.sheet().trim(at)
+                self.trimmed_selection()
             } else {
                 Rect::new(
                     at.min,
-                    Pos::new(at.min.col + w - 1, at.min.row + rows.len() as u32 - 1),
+                    Pos::new(at.min.col + w - 1, row_at(rows.len() as u32 - 1)),
                 )
             };
             if single {
-                for p in dst.iter() {
+                for p in dst.iter().filter(|p| self.rows.visible(p.row)) {
                     picks.enter(&mut sheet, p, &rows[0][0]);
                 }
             } else {
                 for (r, row) in rows.iter().enumerate() {
                     for (c, input) in row.iter().enumerate() {
-                        let p = Pos::new(dst.min.col + c as u32, dst.min.row + r as u32);
+                        let p = Pos::new(dst.min.col + c as u32, row_at(r as u32));
                         picks.enter(&mut sheet, p, input);
                     }
                 }
             }
             dst
         };
+        if landed.max.row >= crate::engine::refs::MAX_ROWS
+            || landed.max.col >= crate::engine::refs::MAX_COLS
+        {
+            tx.announce(
+                "That paste would run past the end of the table.",
+                rune::LiveRegion::Assertive,
+            );
+            return;
+        }
         if let Err((p, ..)) = picks.apply(&mut sheet, now_serial()) {
-            self.open_picker(p, "", tx);
+            if sheet.cell(p).is_some_and(Cell::is_checkbox) {
+                self.select(p, p);
+                grid::reveal(self, p, tx);
+                tx.announce(
+                    format!("Use TRUE or FALSE for the checkbox in {p}."),
+                    rune::LiveRegion::Assertive,
+                );
+            } else {
+                self.open_picker(p, "", tx);
+            }
             return;
         }
         // A copy pastes again and again; a cut moves its cells once.
@@ -629,7 +746,7 @@ fn add(menu: PopupMenu, items: &[(&str, &str)]) -> PopupMenu {
 /// Adds the sort commands, which ask for the column when several are selected.
 fn add_sorts(menu: PopupMenu, app: &App) -> PopupMenu {
     let sheet = app.sheet();
-    let r = sheet.trim(app.sel().rect());
+    let r = app.trimmed_selection();
     let ways = [
         ("sort-up", "Sort Ascending"),
         ("sort-down", "Sort Descending"),
@@ -652,10 +769,11 @@ fn add_sorts(menu: PopupMenu, app: &App) -> PopupMenu {
 
 pub fn cell_menu(app: &App) -> PopupMenu {
     let r = app.sel().rect();
-    let rows = if r.rows() == 1 {
+    let n = app.rows.count(r);
+    let rows = if n == 1 {
         "Delete Row".into()
     } else {
-        format!("Delete {} Rows", r.rows())
+        format!("Delete {n} Rows")
     };
     let cols = if r.cols() == 1 {
         "Delete Column".into()
@@ -676,8 +794,21 @@ pub fn cell_menu(app: &App) -> PopupMenu {
             ("", ""),
         ],
     );
+    let m = add_sorts(m, app).item(PopupItem::new("filter", "Filter Column…"));
+    let m = if r.max.col + 1 < app.sheet().cols() {
+        m.item(PopupItem::new(
+            "freeze-to",
+            if r.max.col == 0 {
+                "Freeze First Column".into()
+            } else {
+                format!("Freeze Through Column {}", col_name(r.max.col))
+            },
+        ))
+    } else {
+        m
+    };
     add(
-        add_sorts(m, app),
+        m,
         &[
             ("", ""),
             ("clear", "Clear Contents"),
@@ -701,6 +832,8 @@ pub fn format_menu(app: &App) -> PopupMenu {
         .separator()
         .item(PopupItem::new("more-decimals", "More Decimals"))
         .item(PopupItem::new("fewer-decimals", "Fewer Decimals"))
+        .separator()
+        .item(PopupItem::new("conditional", "Conditional Formatting…"))
 }
 
 pub fn total_menu() -> PopupMenu {
@@ -719,7 +852,21 @@ pub fn total_menu() -> PopupMenu {
 pub fn more_menu(app: &App) -> PopupMenu {
     let m = PopupMenu::new()
         .item(PopupItem::new("header", "Keep First Row in View").checked(app.sheet().header))
-        .separator();
+        .item(PopupItem::new(
+            "freeze",
+            if app.sheet().frozen == 0 {
+                "Freeze First Column"
+            } else {
+                "Unfreeze Columns"
+            },
+        ))
+        .item(PopupItem::new("filter", "Filter Column…"));
+    let m = if app.sheet().filters.is_empty() {
+        m
+    } else {
+        m.item(PopupItem::new("clear-filters", "Show All Rows"))
+    };
+    let m = m.separator();
     let m = add_sorts(m, app).separator();
     #[cfg(not(target_arch = "wasm32"))]
     let m = m

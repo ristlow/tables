@@ -4,6 +4,7 @@ pub mod choices;
 pub mod date;
 pub mod delimited;
 pub mod eval;
+pub mod filters;
 pub mod functions;
 pub mod parse;
 pub mod refs;

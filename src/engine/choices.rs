@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::eval::{Arg, Env, Res};
+use super::eval::{Env, Res};
 use super::parse::Expr;
-use super::sheet::Cell;
+use super::sheet::{Cell, Tint};
 use super::value::{self, ErrorKind, Format, Value};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,11 +57,16 @@ impl Choice {
 /// A formula filled down a column can share its list, but each row has its own pick.
 pub struct Choices {
     pub items: Rc<[Choice]>,
+    tints: Rc<[Option<Tint>]>,
     pub selected: Option<usize>,
     pub missing: bool,
 }
 
 impl Choices {
+    pub fn tint(&self, index: usize) -> Option<Tint> {
+        self.tints.get(index).copied().flatten()
+    }
+
     pub fn same_options(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.items, &other.items)
             || (self.items.len() == other.items.len()
@@ -81,6 +86,7 @@ impl Choices {
 #[derive(Default)]
 struct Options {
     items: Rc<[Choice]>,
+    tints: Rc<[Option<Tint>]>,
     texts: HashMap<Rc<str>, usize>,
     numbers: HashMap<u64, usize>,
     bools: HashMap<bool, usize>,
@@ -128,13 +134,19 @@ impl Lists {
         args: &[Expr],
         input: Option<&Choice>,
     ) -> Res<Choices> {
-        let share = args.iter().all(|arg| {
-            matches!(
-                arg,
-                Expr::Ref(_) | Expr::Str(_) | Expr::Num(_) | Expr::Bool(_)
-            )
-        });
-        let list = if share {
+        fn shareable(arg: &Expr) -> bool {
+            match arg {
+                Expr::Ref(_) | Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) => true,
+                Expr::Neg(e) | Expr::Plus(e) | Expr::Percent(e) => shareable(e),
+                Expr::Binary(_, a, b) => shareable(a) && shareable(b),
+                Expr::Call(name, args) => {
+                    matches!(name.as_str(), "COLOR" | "BAR" | "IF" | "IFERROR" | "IFNA")
+                        && args.iter().all(shareable)
+                }
+                _ => false,
+            }
+        }
+        let list = if args.iter().all(shareable) {
             self.shared
                 .entry(cell.input.clone())
                 .or_insert_with(|| options(env, args))
@@ -155,6 +167,7 @@ impl Lists {
         };
         Ok(Choices {
             items: list.items.clone(),
+            tints: list.tints.clone(),
             selected,
             missing: picked.is_some() && selected.is_none(),
         })
@@ -165,8 +178,9 @@ impl Lists {
 /// formatting so, for example, the number 7 and the text "007" remain distinct.
 fn options(env: &Env<'_>, args: &[Expr]) -> Res<Rc<Options>> {
     let mut items = Vec::new();
+    let mut tints = Vec::new();
     let mut list = Options::default();
-    let mut add = |v: &Value, format| {
+    let mut add = |v: &Value, format, tint| {
         let next = items.len();
         let (index, item) = match v {
             Value::Text(s) if !s.trim().is_empty() => (
@@ -182,27 +196,38 @@ fn options(env: &Env<'_>, args: &[Expr]) -> Res<Rc<Options>> {
         };
         if *index == next {
             items.push(item);
+            tints.push(tint);
         }
     };
     for arg in args {
-        match env.arg(arg) {
-            Arg::Missing => {}
-            Arg::Val(Value::Err(e)) => return Err(e),
-            Arg::Val(Value::Num(n)) if !n.is_finite() => return Err(ErrorKind::Num),
-            Arg::Val(v) => add(&v, env.format_of(arg)),
-            Arg::Range(r) => {
-                let mut cells: Vec<_> = env.filled(r).collect();
+        match arg {
+            Expr::Missing => {}
+            Expr::Ref(r) => {
+                let mut cells: Vec<_> = env.filled(r.rect()).collect();
                 cells.sort_by_key(|(p, _)| (p.row, p.col));
                 for (p, v) in cells {
                     // An error in one source cell isn't a choice. Still report cycles.
                     if let Value::Err(ErrorKind::Circular) = v {
                         return Err(ErrorKind::Circular);
                     }
-                    add(v, env.values[&p].format);
+                    let c = &env.values[&p];
+                    let tint = c.tint.or_else(|| {
+                        let style = env.sheet.style(p);
+                        style.fill.or(style.color)
+                    });
+                    add(v, c.format, tint);
                 }
+            }
+            _ => {
+                let c = env.compute(arg);
+                if let Value::Err(e) = c.value {
+                    return Err(e);
+                }
+                add(&c.value, c.format, c.tint);
             }
         }
     }
     list.items = items.into();
+    list.tints = tints.into();
     Ok(Rc::new(list))
 }

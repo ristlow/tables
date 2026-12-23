@@ -19,10 +19,20 @@ pub const APP_ID: &str = "app.tables";
 const SAVE_AFTER: f64 = 0.4;
 const UNDO_LIMIT: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Popover {
+    Filter,
     TextColor,
     Fill,
+    FormulaColor {
+        index: usize,
+        tint: Tint,
+        anchor: [f32; 4],
+    },
+    Conditional {
+        comparison: crate::engine::sheet::Comparison,
+        tint: Tint,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Sync(usize),
     /// The apps whose agents can work in the tables.
@@ -39,6 +49,7 @@ pub struct Clip {
     pub doc: String,
     pub rect: Rect,
     pub cells: Vec<Cell>,
+    pub rows: Vec<u32>,
     pub cut: bool,
 }
 
@@ -71,6 +82,7 @@ pub struct App {
     /// Index into `docs` of the table on screen.
     pub open: usize,
     pub calc: Calc,
+    pub rows: crate::engine::filters::Rows,
     pub editing: Option<Editing>,
     /// The text being edited in a cell or the formula bar.
     pub input: TextEdit,
@@ -78,6 +90,9 @@ pub struct App {
     pub search: TextEdit,
     pub sidebar: bool,
     pub popover: Option<Popover>,
+    pub filter: Option<crate::ui::filter::Menu>,
+    /// Draft threshold. A rule only reaches the sheet on Apply.
+    pub threshold: TextEdit,
     /// Whether the colour popover also shows Tailwind's colours.
     pub more_colors: bool,
     /// The one of those under the pointer.
@@ -146,12 +161,15 @@ impl App {
             docs,
             open: 0,
             calc: Calc::default(),
+            rows: Default::default(),
             editing: None,
             input: TextEdit::new(""),
             title: TextEdit::new(""),
             search: TextEdit::new(""),
             sidebar: true,
             popover: None,
+            filter: None,
+            threshold: TextEdit::new(""),
             more_colors: false,
             over_color: None,
             menu: None,
@@ -239,6 +257,7 @@ impl App {
         self.title = TextEdit::new(self.doc().title.clone());
         self.editing = None;
         self.popover = None;
+        self.filter = None;
         self.hold = None;
         self.tab_from = None;
         self.scroll.set([0.0, 0.0]);
@@ -252,6 +271,13 @@ impl App {
         }
         let sheet = self.doc().sheet.clone();
         self.calc.run(&sheet, now_serial());
+        self.rows = crate::engine::filters::Rows::new(&sheet, &self.calc);
+        let mut sel = self.sel();
+        if !self.rows.visible(sel.active.row) || !self.rows.visible(sel.far.row) {
+            sel.active.row = self.rows.nearest(sel.active.row);
+            sel.far.row = self.rows.nearest(sel.far.row);
+            self.doc_mut().select(sel);
+        }
     }
 
     /// Runs one undoable change to the open table.

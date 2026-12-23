@@ -8,6 +8,7 @@ use rune::prefs::Prefs;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::choices::Choice;
+use crate::engine::filters::Filter;
 use crate::engine::{Cell, Pos, Sheet, Style};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::{Location, Synced};
@@ -70,6 +71,10 @@ pub struct Saved {
     pub title: String,
     pub modified: i64,
     header: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    filters: Vec<(u32, Filter)>,
     widths: Vec<(u32, f32)>,
     cells: Vec<(u32, u32, String, Style)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -82,6 +87,13 @@ impl Saved {
             title: doc.title.clone(),
             modified: doc.modified,
             header: doc.sheet.header,
+            frozen: (doc.sheet.frozen != 0).then_some(doc.sheet.frozen),
+            filters: doc
+                .sheet
+                .filters
+                .iter()
+                .map(|(&c, f)| (c, f.clone()))
+                .collect(),
             widths: doc.sheet.widths().iter().map(|(c, w)| (*c, *w)).collect(),
             cells: doc
                 .sheet
@@ -125,6 +137,12 @@ impl Saved {
         for (col, row, picked) in self.choices {
             sheet.choose(Pos::new(col, row), Some(&picked));
         }
+        sheet.frozen = self.frozen.unwrap_or_default().min(sheet.cols() - 1);
+        sheet.filters = self
+            .filters
+            .into_iter()
+            .filter(|(c, _)| *c < sheet.cols())
+            .collect();
         sheet
     }
 }

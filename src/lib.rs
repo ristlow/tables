@@ -103,6 +103,7 @@ fn menus() -> Vec<MenuItem<App>> {
         item!("Format", "Percent", "percent"),
         item!("Format", "Date", "date"),
         item!("Format", "Plain Text", "text"),
+        item!("Format", "Conditional Formatting…", "conditional"),
         item!("Table", "Insert Row Above", "row-above"),
         item!("Table", "Insert Row Below", "row-below"),
         item!("Table", "Insert Column Before", "col-left"),
@@ -113,8 +114,11 @@ fn menus() -> Vec<MenuItem<App>> {
         MenuItem::separator().menu("Table"),
         item!("Table", "Sort Ascending", "sort-up"),
         item!("Table", "Sort Descending", "sort-down"),
+        item!("Table", "Filter Column…", "filter"),
+        item!("Table", "Show All Rows", "clear-filters"),
         item!("Table", "Fill Down", "fill-down", "cmd+d").keys_first(),
         item!("Table", "Fill Right", "fill-right", "cmd+r"),
+        item!("View", "Freeze or Unfreeze Columns", "freeze"),
         item!("View", "Show or Hide Sidebar", "sidebar", "cmd+\\"),
     ];
     #[cfg(unix)]

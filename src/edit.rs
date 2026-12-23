@@ -336,8 +336,9 @@ impl App {
                 self.complete(options[pick], tx)
             }
             Key::Enter => {
+                let from = e.pos;
                 self.commit(tx);
-                self.next_row(ev.mods.shift, tx);
+                self.next_row(from, ev.mods.shift, tx);
             }
             Key::Tab => {
                 self.commit(tx);
@@ -357,15 +358,18 @@ impl App {
                 if can_point {
                     let continuing = e.pointed.is_some();
                     let (a, b) = if continuing { e.point } else { (e.pos, e.pos) };
-                    let sheet = self.sheet();
-                    let to = grid::step(sheet, b, step);
+                    let to = grid::step(self, b, step);
                     self.point_at(if ev.mods.shift && continuing { a } else { to }, to, tx);
                     grid::reveal(self, to, tx);
                 } else if formula {
                     return false;
                 } else {
+                    let from = e.pos;
                     self.commit(tx);
-                    self.go(step, false, tx);
+                    let to = grid::step(self, from, step);
+                    self.select(to, to);
+                    self.tab_from = None;
+                    grid::reveal(self, to, tx);
                 }
             }
             _ => {

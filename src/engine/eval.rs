@@ -6,19 +6,52 @@ use std::collections::BTreeMap;
 use super::functions;
 use super::parse::{Expr, Op};
 use super::refs::{Pos, Rect};
+use super::sheet::{Sheet, Tint};
 use super::value::{ErrorKind, Format, Value};
 
-/// A cell's result and the format it shows in when the user hasn't chosen one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Widget {
+    Plain,
+    Checkbox,
+    Bar,
+}
+
+/// Presentation travels with a result, never with the value another formula reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Computed {
     pub value: Value,
     pub format: Format,
+    pub(super) tint: Option<Tint>,
+    pub(super) widget: Widget,
+}
+
+impl Computed {
+    pub(super) fn new(value: Value, format: Format) -> Self {
+        Self {
+            value,
+            format,
+            tint: None,
+            widget: Widget::Plain,
+        }
+    }
+
+    pub(super) fn error(error: ErrorKind) -> Self {
+        Self::new(Value::Err(error), Format::Auto)
+    }
+
+    pub(super) fn zero_if_empty(mut self) -> Self {
+        if self.value == Value::Empty {
+            self.value = Value::Num(0.0);
+        }
+        self
+    }
 }
 
 pub type Values = BTreeMap<Pos, Computed>;
 
 pub struct Env<'a> {
     pub values: &'a Values,
+    pub sheet: &'a Sheet,
     /// One past the last row and column holding anything, bounding `A:A`.
     pub used: (u32, u32),
     /// The formula's own cell.
@@ -68,7 +101,11 @@ impl Env<'_> {
     }
 
     pub fn eval(&self, e: &Expr) -> Value {
-        self.try_eval(e).unwrap_or_else(Value::Err)
+        self.try_eval(e, false).map_or_else(Value::Err, |c| c.value)
+    }
+
+    pub(super) fn compute(&self, e: &Expr) -> Computed {
+        self.try_eval(e, true).unwrap_or_else(Computed::error)
     }
 
     pub fn arg(&self, e: &Expr) -> Arg {
@@ -88,9 +125,9 @@ impl Env<'_> {
         }
     }
 
-    fn try_eval(&self, e: &Expr) -> Res<Value> {
-        Ok(match e {
-            Expr::Num(n) => Value::Num(*n),
+    fn try_eval(&self, e: &Expr, infer_format: bool) -> Res<Computed> {
+        let value = match e {
+            Expr::Num(n) => Value::num(*n),
             Expr::Str(s) => Value::text(s.as_str()),
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Err(e) => Value::Err(*e),
@@ -100,8 +137,80 @@ impl Env<'_> {
             Expr::Plus(a) => self.eval(a),
             Expr::Percent(a) => Value::num(self.eval(a).as_num()? / 100.0),
             Expr::Binary(op, a, b) => self.binary(*op, &self.eval(a), &self.eval(b))?,
-            Expr::Call(name, args) => functions::call(self, name, args)?,
-        })
+            Expr::Call(name, args) => {
+                // A branch returns its own presentation. Never evaluate it twice to
+                // infer a color or bar: its value or its condition may call RAND().
+                let arg = |i: usize| args.get(i).ok_or(ErrorKind::Value);
+                let branch = |i| self.try_eval(arg(i)?, infer_format);
+                match name.as_str() {
+                    "IF" => {
+                        let yes = self.eval(arg(0)?).as_bool()?;
+                        if !yes && args.len() < 3 {
+                            return Ok(Computed::new(Value::Bool(false), Format::Auto));
+                        }
+                        let mut result = branch(if yes { 1 } else { 2 })?.zero_if_empty();
+                        // A literal zero in IF(paid, 0, cost) is still money.
+                        if infer_format
+                            && result.format == Format::Auto
+                            && let Some(other) = args.get(if yes { 2 } else { 1 })
+                        {
+                            result.format = self.format_of(other);
+                        }
+                        return Ok(result);
+                    }
+                    "IFS" | "CHOOSE" | "SWITCH" => {
+                        let result = branch(functions::branch(self, name, args)?)?;
+                        return Ok(if name == "IFS" {
+                            result.zero_if_empty()
+                        } else {
+                            result
+                        });
+                    }
+                    "IFERROR" | "IFNA" => {
+                        let first = self
+                            .try_eval(arg(0)?, infer_format)
+                            .unwrap_or_else(Computed::error);
+                        if let Value::Err(e) = first.value
+                            && (name == "IFERROR" || e == ErrorKind::NA)
+                        {
+                            return branch(1);
+                        }
+                        return Ok(first.zero_if_empty());
+                    }
+                    "COLOR" | "BAR" => {
+                        if args.len() != 2 || args.iter().any(|a| matches!(a, Expr::Missing)) {
+                            return Err(if name == "BAR" {
+                                ErrorKind::Bar
+                            } else {
+                                ErrorKind::Color
+                            });
+                        }
+                        if name == "BAR" {
+                            let ratio =
+                                self.binary(Op::Div, &self.eval(&args[0]), &self.eval(&args[1]))?;
+                            let mut result = Computed::new(ratio, Format::Percent);
+                            result.widget = Widget::Bar;
+                            return Ok(result);
+                        }
+                        let mut result = branch(0)?;
+                        if !matches!(result.value, Value::Err(_)) {
+                            let color = self.eval(&args[1]).as_text()?;
+                            result.tint = Some(
+                                Tint::try_from(color.to_string()).map_err(|_| ErrorKind::Color)?,
+                            );
+                        }
+                        return Ok(result);
+                    }
+                    _ => functions::call(self, name, args)?,
+                }
+            }
+        };
+        let format = if infer_format {
+            self.format_of(e)
+        } else {
+            Format::Auto
+        };
+        Ok(Computed::new(value, format))
     }
 
     fn binary(&self, op: Op, a: &Value, b: &Value) -> Res<Value> {
@@ -170,7 +279,7 @@ impl Env<'_> {
                     }
                     "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "CEILING" | "FLOOR" | "INT" | "TRUNC"
                     | "ABS" | "LARGE" | "SMALL" | "STDEV" | "SUMIFS" | "AVERAGEIFS" | "MINIFS"
-                    | "MAXIFS" | "INDEX" => first(0, 1),
+                    | "MAXIFS" | "INDEX" | "COLOR" => first(0, 1),
                     "SUMIF" | "AVERAGEIF" => first(if args.len() > 2 { 2 } else { 0 }, args.len()),
                     "SUMPRODUCT" if first(0, args.len()) != Auto => {
                         let all: Vec<_> = args.iter().map(|a| self.format_of(a)).collect();

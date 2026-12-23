@@ -12,9 +12,10 @@ use serde_json::{Map, Value as Json, json};
 use crate::app::{App, now_ms, now_serial};
 use crate::edit::tidy;
 use crate::engine::choices::Choice;
+use crate::engine::filters::Filter;
 use crate::engine::functions::FUNCTIONS;
 use crate::engine::refs::{MAX_COLS, MAX_ROWS, col_index};
-use crate::engine::sheet::Picks;
+use crate::engine::sheet::{Condition, Picks};
 use crate::engine::value::ErrorKind;
 use crate::engine::{
     Calc, Format, HAlign, Pos, Rect, Sheet, Splice, Style, Tint, Value, col_name, parse,
@@ -43,7 +44,11 @@ pub fn instructions() -> String {
          shows above the cells, so leave it out of them. After an edit, check new_errors for \
          formula errors that appeared or changed. Check missing_choices for values no longer in \
          their SELECT lists. They still count in formulas. =SPARK(B2:M2) draws a small trend line \
-         inside its cell. There are no merged cells \
+         inside its cell. =CHECKBOX() returns TRUE or FALSE. =BAR(B2,C2) draws the ratio as a \
+         percentage. COLOR(value,\"Blue\") keeps the value and gives it a color, for example \
+         =SELECT(COLOR(\"To do\",\"Gray\"),COLOR(\"Done\",\"Green\")) or \
+         =COLOR(BAR(B2,C2),IF(B2>C2,\"Red\",\"Green\")). Filters change visibility only. \
+         Cell addresses, formulas and explicit ranges still include hidden rows. There are no merged cells \
          or formulas that read other tables. Functions: {}.",
         names.join(", ")
     )
@@ -57,11 +62,11 @@ pub fn tools() -> Vec<Json> {
             {"type": ["string", "number", "boolean", "null"]},
             {
                 "type": "object",
-                "description": "Set a SELECT formula and its initial choice in one cell.",
+                "description": "Set a SELECT or CHECKBOX formula and its initial choice in one cell.",
                 "required": ["formula", "choice"],
                 "properties": {
-                    "formula": {"type": "string", "description": "A dropdown formula such as =SELECT($A$2:$A$6)."},
-                    "choice": {"type": ["string", "number", "boolean"], "description": "One of the options, or an empty string to leave it blank."}
+                    "formula": {"type": "string", "description": "Use =CHECKBOX() or a dropdown such as =SELECT($A$2:$A$6)."},
+                    "choice": {"type": ["string", "number", "boolean"], "description": "A boolean for CHECKBOX, an option for SELECT, or an empty string to reset it."}
                 },
                 "additionalProperties": false
             }
@@ -76,10 +81,23 @@ pub fn tools() -> Vec<Json> {
             "type": ["string", "null"],
             "description": format!(
                 "{what} color: {named}, which suit light and dark mode, or a fixed one: Black, \
-                 White, or a Tailwind color such as \"Sky 400\"."
+                 White, #RRGGBB, or a Tailwind color such as \"Sky 400\"."
             ),
         })
     };
+    let frozen = json!({
+        "type":"integer", "minimum":0, "maximum": MAX_COLS - 1,
+        "description":"Number of leading columns to keep in view. Use 0 to unfreeze."
+    });
+    let filters = json!({
+        "type": "object",
+        "description": "Replace the view filters by column. All must match. Use {} to show all rows. Use a typed value or a test, e.g. {\"B\":\"Done\",\"C\":true,\"D\":{\"is\":\"negative\"}}.",
+        "additionalProperties": {"anyOf":[
+            {"type":["string","number","boolean"]},
+            {"type":"object", "required":["is"], "additionalProperties":false,
+                "properties":{"is":{"enum":["blank","error","negative","positive","above_one"]}}}
+        ]}
+    });
     let style = json!({
         "range": {"type": "string", "description": "A1:D1, B:B for a column's cells in use, or several ranges separated by commas."},
         "bold": {"type": "boolean"},
@@ -87,6 +105,16 @@ pub fn tools() -> Vec<Json> {
         "align": {"enum": ["Left", "Center", "Right", null]},
         "color": tint("Text"),
         "fill": tint("Background"),
+        "condition": {
+            "type": ["object", "null"],
+            "description": "Color numbers that match this rule. Use null to clear the rule.",
+            "properties": {
+                "comparison": {"enum":["Less","LessEqual","Equal","NotEqual","GreaterEqual","Greater"]},
+                "value": {"type":"number"},
+                "tint": {"type":"string","description":"A color such as Red, Sky 400 or #2266FF."}
+            },
+            "required":["comparison","value","tint"], "additionalProperties": false
+        },
         "format": {"enum": ["Auto", "Number", "Currency", "Percent", "Date", "Text"]},
         "decimals": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
     });
@@ -139,7 +167,8 @@ pub fn tools() -> Vec<Json> {
              entered, such as the formula, for cells where that differs. Reading one SELECT cell \
              returns `options`. In `options_by_cell`, adjacent dropdowns with the same options \
              share a range key such as B2:B5. When labels repeat, `option_values` gives the \
-             typed choices for that range. Check `missing_choices` for outdated values. If \
+             typed choices for that range. Read styles for computed_colors and option_colors. \
+             Rows include filtered-out cells at their original addresses. Check `missing_choices` for outdated values. If \
              `option_counts` lists a shortened range, read one cell from it.",
             true,
             &["table"],
@@ -152,7 +181,7 @@ pub fn tools() -> Vec<Json> {
         tool(
             "screenshot_table",
             "See a table's rendered cells as a PNG to check column widths, cut-off text and \
-             formatting. Leaves the window alone. Large ranges show the top left portion. \
+             formatting. By default respects filters. Give a range to see every row in it. Leaves the window alone. Large ranges show the top left portion. \
              Check the returned range and request another range to see more.",
             true,
             &["table"],
@@ -171,6 +200,8 @@ pub fn tools() -> Vec<Json> {
                 "title": {"type": "string"},
                 "location_id": {"type": "integer", "minimum": 0, "description": "A visible location's id from list_tables."},
                 "rows": rows,
+                "frozen_columns": frozen,
+                "filters": filters,
                 "header": {"type": "boolean", "description": "Keep the first row in view and out of sorting. Default: false."},
             }),
         ),
@@ -178,7 +209,7 @@ pub fn tools() -> Vec<Json> {
             "write_cells",
             "Write a block of cells. In a SELECT dropdown, write an available option to pick it, \
              or an empty string to clear the choice. Set formula and choice together in a cell \
-             object to create a dropdown with a value. Returns results, missing_choices, errors and \
+             object to create a dropdown or checkbox with a value. Write true, false or an empty string to change an existing checkbox. Returns results, missing_choices, errors and \
              new_errors for cells where an error appeared or changed.",
             false,
             &["table", "start", "rows"],
@@ -223,7 +254,8 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "sort_rows",
-            "Sort rows by one column. A shared SELECT list sorts in option order. Returns the \
+            "Sort rows by one column. With filters, the default sort moves visible rows only. \
+             An explicit range includes all rows in it. A shared SELECT list sorts in option order. Returns the \
              sorted range and new_errors. Existing errors that move with their rows don't count \
              as new.",
             false,
@@ -237,12 +269,14 @@ pub fn tools() -> Vec<Json> {
         ),
         tool(
             "update_table",
-            "Rename a table, keep its first row in view, or set column widths.",
+            "Rename a table, pin its first row or leading columns, set filters, or change column widths.",
             false,
             &["table"],
             json!({
                 "table": table,
                 "title": {"type": "string"},
+                "frozen_columns": frozen,
+                "filters": filters,
                 "header": {"type": "boolean", "description": "Keep the first row in view and out of sorting."},
                 "widths": {
                     "type": "object",
@@ -305,6 +339,8 @@ struct Create {
     rows: Rows,
     #[serde(default)]
     header: bool,
+    frozen_columns: Option<u32>,
+    filters: Option<BTreeMap<String, Filter>>,
 }
 
 #[derive(Deserialize)]
@@ -329,6 +365,7 @@ struct Restyle {
     align: Option<Option<HAlign>>,
     color: Option<Option<Tint>>,
     fill: Option<Option<Tint>>,
+    condition: Option<Option<Condition>>,
     format: Option<Format>,
     decimals: Option<Option<u8>>,
 }
@@ -354,6 +391,7 @@ impl Restyle {
             align: given(&mut fields, "align")?,
             color: given(&mut fields, "color")?,
             fill: given(&mut fields, "fill")?,
+            condition: given(&mut fields, "condition")?,
             format: given(&mut fields, "format")?,
             decimals: given(&mut fields, "decimals")?,
         };
@@ -372,6 +410,7 @@ impl Restyle {
         st.align = self.align.unwrap_or(st.align);
         st.color = self.color.unwrap_or(st.color);
         st.fill = self.fill.unwrap_or(st.fill);
+        st.condition = self.condition.unwrap_or(st.condition);
         if let Some(format) = self.format {
             st.format = format;
             st.decimals = None;
@@ -404,6 +443,8 @@ struct Update {
     table: String,
     title: Option<String>,
     header: Option<bool>,
+    frozen_columns: Option<u32>,
+    filters: Option<BTreeMap<String, Filter>>,
     #[serde(default)]
     widths: BTreeMap<String, f32>,
 }
@@ -428,6 +469,12 @@ impl Response {
                 let mut out = json!({"range": shot.range.to_string()});
                 if shot.requested != shot.range {
                     out["requested"] = json!(shot.requested.to_string());
+                }
+                if shot.rows.len() != shot.range.rows() as usize
+                    || shot.requested.min.row != shot.range.min.row
+                {
+                    out["visible_rows"] =
+                        json!(shot.rows.iter().map(|r| r + 1).collect::<Vec<_>>());
                 }
                 out["png"] = Json::String(BASE64_STANDARD.encode(shot.png()?));
                 Ok(out)
@@ -572,7 +619,13 @@ fn screenshot(app: &App, a: Capture) -> Result<Screenshot, String> {
         let range = asked
             .or_else(|| used(sheet))
             .unwrap_or(Rect::cell(Pos::new(0, 0)));
-        let mut shot = Screenshot::new(sheet, calc, range, app.dark.get());
+        let mut shot = Screenshot::new(
+            sheet,
+            calc,
+            range,
+            app.dark.get(),
+            asked.is_none() && !sheet.filters.is_empty(),
+        );
         if asked.is_none() {
             shot.include_overflow(sheet);
         }
@@ -589,6 +642,8 @@ fn read(app: &App, a: Read) -> Reply {
             "id": doc.id,
             "title": doc.title,
             "header": sheet.header,
+            "frozen_columns": sheet.frozen,
+            "filters": sheet.filters.iter().map(|(&c, f)| (col_name(c), f)).collect::<BTreeMap<_,_>>(),
             "used": used(sheet).map(|r| r.to_string()),
         });
         let wanted = used(sheet).and_then(|u| {
@@ -604,6 +659,15 @@ fn read(app: &App, a: Read) -> Reply {
         };
         let last = r.max.row;
         r.max.row = last.min(r.min.row + (READ_LIMIT / r.cols()).max(1) - 1);
+        if !sheet.filters.is_empty() {
+            let view = crate::engine::filters::Rows::new(sheet, calc);
+            out["hidden_rows"] = json!(
+                (r.min.row..=r.max.row)
+                    .filter(|&row| !view.visible(row))
+                    .map(|row| row + 1)
+                    .collect::<Vec<_>>()
+            );
+        }
         let (mut inputs, mut styles) = (Map::new(), Map::new());
         let rows: Vec<Vec<String>> = (r.min.row..=r.max.row)
             .map(|row| {
@@ -613,6 +677,11 @@ fn read(app: &App, a: Read) -> Reply {
                         let shown = calc.display(sheet, p);
                         if sheet.input(p) != shown {
                             inputs.insert(p.to_string(), json!(sheet.input(p)));
+                        }
+                        if a.styles
+                            && let Some(tint) = calc.tint(p)
+                        {
+                            out["computed_colors"][p.to_string()] = json!(tint);
                         }
                         if a.styles && sheet.style(p) != Style::default() {
                             styles.insert(p.to_string(), json!(sheet.style(p)));
@@ -625,7 +694,7 @@ fn read(app: &App, a: Read) -> Reply {
         out["range"] = json!(r.to_string());
         out["rows"] = json!(rows);
         out["inputs"] = Json::Object(inputs);
-        read_options(&mut out, sheet, calc, r);
+        read_options(&mut out, sheet, calc, r, a.styles);
         if a.styles {
             out["styles"] = Json::Object(styles);
         }
@@ -641,13 +710,13 @@ fn read(app: &App, a: Read) -> Reply {
 }
 
 /// Group matching dropdowns on this page before counting their labels against the read limit.
-fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
+fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect, styles: bool) {
     let mut lists = BTreeMap::new();
     for p in r.iter() {
         let Some(list) = calc.choices(p) else {
             continue;
         };
-        lists.insert(p, &list.items);
+        lists.insert(p, list);
         if list.missing {
             out["missing_choices"][p.to_string()] = json!(calc.display(sheet, p));
             if r.is_single() {
@@ -657,12 +726,15 @@ fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
     }
 
     let mut options_left = READ_LIMIT as usize;
-    while let Some((p, items)) = lists.pop_first() {
+    while let Some((p, list)) = lists.pop_first() {
+        let items = &list.items;
         // Extend down the column, then across only where the whole column matches.
         let same = |q| {
-            lists
-                .get(&q)
-                .is_some_and(|&other| Rc::ptr_eq(items, other) || items == other)
+            lists.get(&q).is_some_and(|&other| {
+                Rc::ptr_eq(items, &other.items)
+                    || (items == &other.items
+                        && (!styles || (0..items.len()).all(|i| list.tint(i) == other.tint(i))))
+            })
         };
         let mut group = Rect::cell(p);
         while same(Pos::new(p.col, group.max.row + 1)) {
@@ -691,6 +763,10 @@ fn read_options(out: &mut Json, sheet: &Sheet, calc: &Calc, r: Rect) {
                     })
                     .collect(),
             );
+        }
+        if styles && (0..n).any(|i| list.tint(i).is_some()) {
+            out["option_colors"][group.to_string()] =
+                json!((0..n).map(|i| list.tint(i)).collect::<Vec<_>>());
         }
         let options = json!(labels);
         if r.is_single() {
@@ -735,14 +811,18 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
                     let (Some(Json::String(formula)), Some(choice)) =
                         (fields.get("formula"), fields.get("choice"))
                     else {
-                        return Err(format!("Give {p} a SELECT formula and a choice."));
+                        return Err(format!(
+                            "Give {p} a SELECT or CHECKBOX formula and a choice."
+                        ));
                     };
                     if fields.len() != 2 {
                         return Err(format!("Only formula and choice are allowed in {p}."));
                     }
                     sheet.enter(p, &tidy(formula));
                     if !picks.pick(sheet, p, literal(choice, p)?) {
-                        return Err(format!("{p} needs a SELECT formula to set a choice."));
+                        return Err(format!(
+                            "{p} needs a SELECT or CHECKBOX formula to set a choice."
+                        ));
                     }
                 }
                 Json::String(s) if s.starts_with('=') && sheet.style(p).format != Format::Text => {
@@ -763,6 +843,11 @@ fn enter(sheet: &mut Sheet, start: Pos, rows: &Rows) -> Result<(), String> {
     picks
         .apply(sheet, now_serial())
         .map_err(|(p, input, list)| {
+            if sheet.cell(p).is_some_and(crate::engine::Cell::is_checkbox) {
+                return format!(
+                    "{p} is a checkbox. Use true, false or an empty string to uncheck it."
+                );
+            }
             let problem = format!("{input:?} isn’t an option for {p}.");
             let Some(list) = list else {
                 return format!("{problem} The formula couldn’t produce a list.");
@@ -873,6 +958,31 @@ fn report(app: &App, id: &str, wrote: Option<Rect>, before: Errors) -> Reply {
     }))
 }
 
+fn set_view(
+    sheet: &mut Sheet,
+    frozen: Option<u32>,
+    filters: Option<BTreeMap<String, Filter>>,
+) -> Result<(), String> {
+    if let Some(count) = frozen {
+        if count >= sheet.cols() {
+            return Err("Leave at least one column unfrozen.".into());
+        }
+        sheet.frozen = count;
+    }
+    if let Some(filters) = filters {
+        sheet.filters.clear();
+        for (name, filter) in filters {
+            let col = column(&name)?;
+            if col >= sheet.cols() || sheet.filters.insert(col, filter).is_some() {
+                return Err(format!(
+                    "Use an existing column only once in filters: {name}."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create(app: &mut App, a: Create, tx: &mut Tx) -> Reply {
     let place = match a.location_id {
         Some(i) if app.link.places.get(i).is_some_and(|p| !p.hidden) => i,
@@ -887,6 +997,7 @@ fn create(app: &mut App, a: Create, tx: &mut Tx) -> Reply {
     let mut sheet = Sheet::default();
     sheet.header = a.header;
     enter(&mut sheet, start, &a.rows)?;
+    set_view(&mut sheet, a.frozen_columns, a.filters)?;
     app.add_doc(a.title.trim(), sheet);
     let id = app.docs[0].id.clone();
     if place != LOCAL {
@@ -1017,14 +1128,23 @@ fn sort(app: &mut App, a: Sort, tx: &mut Tx) -> Reply {
         None => sheet.sort_region(Pos::new(col, u32::from(sheet.header))),
     };
     let region = region.ok_or("There aren’t two filled rows there to sort.")?;
-    let (order, before) = with_results(app, i, |_, calc| {
-        let order = calc.sort_order(region, col, a.descending);
+    let visible_only = a.range.is_none() && !sheet.filters.is_empty();
+    let (order, before) = with_results(app, i, |sheet, calc| {
+        let order = if visible_only {
+            let view = crate::engine::filters::Rows::new(sheet, calc);
+            calc.sort_visible(region, col, a.descending, &view)
+        } else {
+            calc.sort_order(region, col, a.descending)
+        };
         let before = errors(calc).map(|(p, e)| (order.moved_pos(p), e)).collect();
         (order, before)
     });
     app.change_at(i, tx, |s| s.sort(&order));
     let mut out = report(app, &a.table, None, before)?;
     out["sorted"] = json!(region.to_string());
+    if visible_only {
+        out["visible_only"] = json!(true);
+    }
     Ok(out)
 }
 
@@ -1036,12 +1156,18 @@ fn update(app: &mut App, a: Update, tx: &mut Tx) -> Reply {
         .iter()
         .map(|(name, w)| Ok((column(name)?, *w)))
         .collect::<Result<Vec<_>, String>>()?;
+    let mut sheet = app.docs[i].sheet.clone();
+    if a.filters.is_some() || a.frozen_columns.is_some() {
+        not_typing(app, i)?;
+    }
+    set_view(&mut sheet, a.frozen_columns, a.filters)?;
     let before = previous_errors(app, i);
     if let Some(title) = &a.title {
         app.rename_at(i, title.trim(), tx)?;
     }
     let i = find(app, &id)?;
     app.change_at(i, tx, |s| {
+        *s = sheet;
         s.header = a.header.unwrap_or(s.header);
         for (col, w) in widths {
             s.set_width(col, w);

@@ -33,8 +33,11 @@ pub const FUNCTIONS: &[Function] = functions! {
     "AVERAGE" "range, …" "Mean of the numbers";
     "AVERAGEIF" "range, criterion, [average_range]" "Mean of the cells that match";
     "AVERAGEIFS" "average_range, range, criterion, …" "Mean of the cells that match every criterion";
+    "BAR" "value, max" "Shows a fraction as a progress bar";
     "CEILING" "number, [multiple]" "Rounds up to a multiple";
+    "CHECKBOX" "" "A checkbox that returns TRUE when checked and FALSE otherwise";
     "CHOOSE" "index, value1, …" "Picks a value by position";
+    "COLOR" "value, color" "Shows a value in a named color or #RRGGBB";
     "COLUMN" "[cell]" "Column number of a cell";
     "COLUMNS" "range" "Number of columns in a range";
     "CONCAT" "text, …" "Joins text together";
@@ -514,6 +517,45 @@ fn check_len(n: usize) -> Res<()> {
     if n > MAX_TEXT { Err(BAD) } else { Ok(()) }
 }
 
+/// Return the chosen argument so its value and presentation travel together.
+pub(super) fn branch(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<usize> {
+    let a = Args { env, args };
+    match name {
+        "IFS" => {
+            for i in (0..a.len()).step_by(2) {
+                if a.val(i)?.as_bool()? {
+                    return Ok(i + 1);
+                }
+            }
+            Err(ErrorKind::NA)
+        }
+        "SWITCH" => {
+            let v = a.val(0)?;
+            let mut i = 1;
+            while i + 1 < a.len() {
+                if a.val(i)?.compare(&v).is_eq() {
+                    return Ok(i + 1);
+                }
+                i += 2;
+            }
+            if i < a.len() {
+                Ok(i)
+            } else {
+                Err(ErrorKind::NA)
+            }
+        }
+        "CHOOSE" => {
+            let i = a.int(0)?;
+            if i < 1 || i as usize >= a.len() {
+                Err(BAD)
+            } else {
+                Ok(i as usize)
+            }
+        }
+        _ => Err(BAD),
+    }
+}
+
 pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
     let a = Args { env, args };
     let num = |n: f64| Ok(Value::num(n));
@@ -727,48 +769,9 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
         }
 
         // Logic
-        "IF" => {
-            let branch = if a.val(0)?.as_bool()? { 1 } else { 2 };
-            if branch == 2 && a.len() < 3 {
-                Ok(Value::Bool(false))
-            } else {
-                zero_if_empty(a.raw(branch)?)
-            }
-        }
-        "IFS" => {
-            for i in (0..a.len()).step_by(2) {
-                if a.val(i)?.as_bool()? {
-                    return zero_if_empty(a.raw(i + 1)?);
-                }
-            }
-            Err(ErrorKind::NA)
-        }
-        "SWITCH" => {
-            let v = a.val(0)?;
-            let mut i = 1;
-            while i + 1 < a.len() {
-                if a.val(i)?.compare(&v).is_eq() {
-                    return a.raw(i + 1);
-                }
-                i += 2;
-            }
-            if i < a.len() {
-                a.raw(i)
-            } else {
-                Err(ErrorKind::NA)
-            }
-        }
         "AND" => Ok(Value::Bool(a.bools()?.into_iter().all(|b| b))),
         "OR" => Ok(Value::Bool(a.bools()?.into_iter().any(|b| b))),
         "NOT" => Ok(Value::Bool(!a.val(0)?.as_bool()?)),
-        "IFERROR" => match a.raw(0)? {
-            Value::Err(_) => a.raw(1),
-            v => zero_if_empty(v),
-        },
-        "IFNA" => match a.raw(0)? {
-            Value::Err(ErrorKind::NA) => a.raw(1),
-            v => zero_if_empty(v),
-        },
         "ISBLANK" => Ok(Value::Bool(a.raw(0)? == Value::Empty)),
         "ISNUMBER" => Ok(Value::Bool(matches!(a.raw(0)?, Value::Num(_)))),
         "ISTEXT" => Ok(Value::Bool(matches!(a.raw(0)?, Value::Text(_)))),
@@ -843,14 +846,6 @@ pub fn call(env: &Env<'_>, name: &str, args: &[Expr]) -> Res<Value> {
                 r.min.col + col as u32 - 1,
                 r.min.row + row as u32 - 1,
             )))
-        }
-        "CHOOSE" => {
-            let i = a.int(0)?;
-            if i < 1 || i as usize >= a.len() {
-                Err(BAD)
-            } else {
-                a.raw(i as usize)
-            }
         }
         "ROW" => num(f64::from(if a.has(0) {
             a.range(0)?.min.row

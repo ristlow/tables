@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::choices::{Choice, Choices, Lists};
 use super::date;
-use super::eval::{Computed, Env, Values};
+use super::eval::{Computed, Env, Values, Widget};
+use super::filters::Rows;
 use super::parse::{self, Expr};
 use super::refs::{MAX_COLS, MAX_ROWS, Pos, Rect, Splice};
 use super::tailwind::{HUES, STEPS};
@@ -34,6 +35,7 @@ pub enum Tint {
     // Fixed colours, the same in light and dark.
     Black,
     White,
+    Rgb(u32),
     /// A Tailwind colour, by its place in [`HUES`] and [`STEPS`].
     Shade {
         hue: u8,
@@ -63,6 +65,7 @@ impl Tint {
 
     pub fn name(self) -> String {
         match self {
+            Self::Rgb(rgb) => format!("#{rgb:06X}"),
             Self::Shade { hue, step } => {
                 format!("{} {}", HUES[hue as usize].0, STEPS[step as usize])
             }
@@ -75,6 +78,7 @@ impl Tint {
         match self {
             Self::Black => Some(0x00_0000),
             Self::White => Some(0xFF_FFFF),
+            Self::Rgb(rgb) => Some(rgb),
             Self::Shade { hue, step } => Some(HUES[hue as usize].1[step as usize]),
             _ => None,
         }
@@ -90,10 +94,13 @@ impl From<Tint> for String {
 impl TryFrom<String> for Tint {
     type Error = String;
 
-    /// Reads a name, or a Tailwind class's ending such as `sky-400`.
+    /// Reads a name, a Tailwind class's ending such as `sky-400`, or `#RRGGBB`.
     fn try_from(s: String) -> Result<Self, String> {
         let place = |i: Option<usize>| i.map(|i| i as u8);
-        let found = if let Some((hue, step)) = s.split_once([' ', '-']) {
+        let found = if let Some(hex) = s.strip_prefix('#') {
+            (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| Self::Rgb(u32::from_str_radix(hex, 16).unwrap()))
+        } else if let Some((hue, step)) = s.split_once([' ', '-']) {
             let hue = place(HUES.iter().position(|h| h.0.eq_ignore_ascii_case(hue)));
             let step = place(STEPS.iter().position(|n| step.parse() == Ok(*n)));
             hue.zip(step).map(|(hue, step)| Self::Shade { hue, step })
@@ -101,7 +108,42 @@ impl TryFrom<String> for Tint {
             (Self::ALL.into_iter().chain([Self::Black, Self::White]))
                 .find(|t| t.name().eq_ignore_ascii_case(&s))
         };
-        found.ok_or_else(|| format!("{s:?} isn’t a color. Use one like Green or Sky 400."))
+        found.ok_or_else(|| format!("{s:?} isn’t a color. Use Green, Sky 400 or #RRGGBB."))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Comparison {
+    Less,
+    LessEqual,
+    Equal,
+    NotEqual,
+    GreaterEqual,
+    Greater,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub comparison: Comparison,
+    pub value: f64,
+    pub tint: Tint,
+}
+
+impl Condition {
+    fn matches(self, value: &Value) -> bool {
+        if !self.value.is_finite() || !matches!(value, Value::Num(n) if n.is_finite()) {
+            return false;
+        }
+        let order = value.compare(&Value::Num(self.value));
+        match self.comparison {
+            Comparison::Less => order.is_lt(),
+            Comparison::LessEqual => order.is_le(),
+            Comparison::Equal => order.is_eq(),
+            Comparison::NotEqual => order.is_ne(),
+            Comparison::GreaterEqual => order.is_ge(),
+            Comparison::Greater => order.is_gt(),
+        }
     }
 }
 
@@ -112,7 +154,7 @@ pub enum HAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
     #[serde(skip_serializing_if = "is_default")]
@@ -125,6 +167,8 @@ pub struct Style {
     pub color: Option<Tint>,
     #[serde(skip_serializing_if = "is_default")]
     pub fill: Option<Tint>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub condition: Option<Condition>,
     #[serde(skip_serializing_if = "is_default")]
     pub format: Format,
     #[serde(skip_serializing_if = "is_default")]
@@ -139,8 +183,14 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 pub struct Cell {
     pub input: Rc<str>,
     pub style: Style,
-    /// Kept separate so the formula bar always shows the list, even after a pick.
+    /// Kept separate so the formula bar always shows the control's formula.
     pub choice: Option<Rc<Choice>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Select,
+    Checkbox,
 }
 
 impl Default for Cell {
@@ -162,9 +212,20 @@ impl Cell {
         self.style.format != Format::Text && self.input.len() > 1 && self.input.starts_with('=')
     }
 
-    fn is_select(&self) -> bool {
-        self.is_formula()
-            && parse::parse(&self.input[1..]).is_ok_and(|expr| expr.choices().is_some())
+    fn control(&self) -> Option<Control> {
+        if !self.is_formula() {
+            return None;
+        }
+        let expr = parse::parse(&self.input[1..]).ok()?;
+        if expr.is_checkbox() {
+            Some(Control::Checkbox)
+        } else {
+            expr.choices().map(|_| Control::Select)
+        }
+    }
+
+    pub fn is_checkbox(&self) -> bool {
+        self.control() == Some(Control::Checkbox)
     }
 }
 
@@ -178,6 +239,9 @@ pub struct Sheet {
     widths: Rc<BTreeMap<u32, f32>>,
     /// The first row stays in view while the rest scrolls, and sorting leaves it alone.
     pub header: bool,
+    /// Leading columns kept in view while scrolling horizontally.
+    pub frozen: u32,
+    pub filters: BTreeMap<u32, super::filters::Filter>,
     cols: u32,
     rows: u32,
 }
@@ -188,6 +252,8 @@ impl Default for Sheet {
             cells: Rc::default(),
             widths: Rc::default(),
             header: false,
+            frozen: 0,
+            filters: BTreeMap::new(),
             cols: START_COLS,
             rows: START_ROWS,
         }
@@ -278,8 +344,13 @@ impl Sheet {
                 cell.style.format = format;
             }
         }
+        // Only a boolean pick could belong to either kind of control.
+        let previous = cell.choice.as_deref().map(|picked| match picked {
+            Choice::Bool(_) if cell.is_checkbox() => Control::Checkbox,
+            _ => Control::Select,
+        });
         cell.input = input.into();
-        if cell.choice.is_some() && !cell.is_select() {
+        if previous.is_some() && previous != cell.control() {
             cell.choice = None;
         }
         self.put(p, cell);
@@ -325,10 +396,14 @@ impl Sheet {
 
     /// Whole-column and whole-row selections cut to the part in use.
     pub fn trim(&self, r: Rect) -> Rect {
+        self.trim_from(r, 0)
+    }
+
+    /// A filtered column selection starts at the first visible row.
+    pub fn trim_from(&self, mut r: Rect, first_row: u32) -> Rect {
         let (cols, rows) = self.used();
-        let mut r = r;
-        if r.min.row == 0 && r.max.row + 1 >= self.rows {
-            r.max.row = rows.max(1) - 1;
+        if r.min.row == first_row && r.max.row + 1 >= self.rows {
+            r.max.row = rows.saturating_sub(1).max(first_row);
         }
         if r.min.col == 0 && r.max.col + 1 >= self.cols {
             r.max.col = cols.max(1) - 1;
@@ -351,6 +426,14 @@ impl Sheet {
             .collect();
         self.cells = Rc::new(cells);
         if edit.cols {
+            self.filters = std::mem::take(&mut self.filters)
+                .into_iter()
+                .filter_map(|(c, f)| Some((edit.moved(c)?, f)))
+                .filter(|(c, _)| *c < MAX_COLS)
+                .collect();
+            if edit.at < self.frozen {
+                self.frozen = edit.moved(self.frozen).unwrap_or(edit.at).min(MAX_COLS - 1);
+            }
             self.widths = Rc::new(
                 self.widths
                     .iter()
@@ -398,10 +481,22 @@ impl Sheet {
                         "STDEV",
                         "VAR",
                     ];
+                    let mut above = None;
                     args.iter().any(|arg| match arg {
                         Expr::Ref(r) => {
                             let r = r.rect();
-                            r.rows() > 1 && r.max.row < row && AGGREGATES.contains(&name.as_str())
+                            if r.max.row >= row || !AGGREGATES.contains(&name.as_str()) {
+                                return false;
+                            }
+                            // Insert Total may name separate rows, as in SUM(C2,C4).
+                            // Don't count a criteria argument as a second row.
+                            r.rows() > 1
+                                || (matches!(
+                                    name.as_str(),
+                                    "SUM" | "COUNT" | "AVERAGE" | "MIN" | "MAX"
+                                ) && above.replace(r.min).is_some_and(|prev| {
+                                    prev.col == r.min.col && prev.row != r.min.row
+                                }))
                         }
                         _ => totals(arg, row),
                     })
@@ -429,20 +524,50 @@ impl Sheet {
         r.max.row = (filled.iter().filter(|p| !self.input(**p).is_empty()))
             .map(|p| p.row)
             .max()?;
-        self.without_total(r)
+        self.sortable_rows(r)
     }
 
-    /// The sort column may only hold a label like “Sum”. Check every column being moved.
-    fn without_total(&self, mut r: Rect) -> Option<Rect> {
-        let closes = |col: u32| {
-            r.max.row > r.min.row
-                && self.is_total(Pos::new(col, r.max.row))
-                && !self.is_total(Pos::new(col, r.max.row - 1))
-        };
-        if (r.min.col..=r.max.col).any(closes) {
+    /// The sort or filter column may only hold a label like “Sum”.
+    fn closes_with_total(&self, r: Rect) -> bool {
+        let mut repeated = false;
+        let mut other = false;
+        for col in r.min.col..=r.max.col {
+            let p = Pos::new(col, r.max.row);
+            if self.is_total(p) {
+                if !self.is_total(Pos::new(col, p.row - 1)) {
+                    return true;
+                }
+                repeated = true;
+            } else if !self.input(p).is_empty() {
+                other = true;
+            }
+        }
+        // A filtered subtotal can sit just below the grand total. Repeated
+        // formulas alongside data, on the other hand, belong to their rows.
+        repeated && !other
+    }
+
+    fn trim_totals(&self, mut r: Rect) -> Rect {
+        while r.max.row > r.min.row && self.closes_with_total(r) {
             r.max.row -= 1;
         }
+        r
+    }
+
+    fn sortable_rows(&self, r: Rect) -> Option<Rect> {
+        let r = self.trim_totals(r);
         (r.max.row > r.min.row).then_some(r)
+    }
+
+    /// The rows to offer in filters, excluding a header and any closing totals.
+    pub fn data_rows(&self) -> std::ops::Range<u32> {
+        let (cols, end) = self.used();
+        let start = u32::from(self.header).min(end);
+        if end == start {
+            return start..end;
+        }
+        let r = Rect::new(Pos::new(0, start), Pos::new(cols - 1, end - 1));
+        start..self.trim_totals(r).max.row + 1
     }
 
     /// The rows a sort by `at`'s column would reorder: the run of filled cells around it, leaving
@@ -465,7 +590,7 @@ impl Sheet {
             hi += 1;
         }
         let cols = self.used().0;
-        self.without_total(Rect::new(Pos::new(0, lo), Pos::new(cols - 1, hi)))
+        self.sortable_rows(Rect::new(Pos::new(0, lo), Pos::new(cols - 1, hi)))
             .filter(|r| r.contains(at))
     }
 
@@ -474,6 +599,9 @@ impl Sheet {
         let old = self.cells.clone();
         for from in order.region.iter() {
             let to = order.moved_pos(from);
+            if from == to {
+                continue;
+            }
             let mut cell = old.get(&from).cloned().unwrap_or_default();
             if cell.is_formula() {
                 cell.input =
@@ -487,6 +615,11 @@ impl Sheet {
     /// Extends `src` over `dst` (which contains it) as dragging the fill handle does: formulas
     /// shift, sequences continue, and anything else repeats.
     pub fn fill(&mut self, src: Rect, dst: Rect) {
+        self.fill_visible(src, dst, &Rows::default());
+    }
+
+    pub fn fill_visible(&mut self, src: Rect, dst: Rect, rows: &Rows) {
+        // Sequences advance by visible steps. References shift by the actual distance.
         let vertical = dst.min.col == src.min.col && dst.max.col == src.max.col;
         let lanes = if vertical {
             src.min.col..=src.max.col
@@ -494,21 +627,30 @@ impl Sheet {
             src.min.row..=src.max.row
         };
         for lane in lanes {
+            if !vertical && !rows.visible(lane) {
+                continue;
+            }
             let at = |i: u32| {
                 if vertical {
-                    Pos::new(lane, i)
+                    Pos::new(lane, rows.at(i))
                 } else {
                     Pos::new(i, lane)
                 }
             };
             let span = |r: Rect| {
                 if vertical {
-                    (r.min.row, r.max.row)
+                    (
+                        rows.index(r.min.row),
+                        rows.index(r.max.row + 1).saturating_sub(1),
+                    )
                 } else {
                     (r.min.col, r.max.col)
                 }
             };
             let ((s0, s1), (d0, d1)) = (span(src), span(dst));
+            if vertical && rows.index(src.min.row) == rows.index(src.max.row + 1) {
+                return;
+            }
             let cells: Vec<Cell> = (s0..=s1)
                 .map(|i| self.cells.get(&at(i)).cloned().unwrap_or_default())
                 .collect();
@@ -519,8 +661,9 @@ impl Sheet {
                 let from = offset.rem_euclid(n);
                 let mut cell = cells[from as usize].clone();
                 if cell.is_formula() {
-                    let d = offset - from;
-                    let (dc, dr) = if vertical { (0, d) } else { (d, 0) };
+                    let source = at(s0 + from as u32);
+                    let dc = i64::from(at(i).col) - i64::from(source.col);
+                    let dr = i64::from(at(i).row) - i64::from(source.row);
                     cell.input = parse::shift_input(&cell.input, dc, dr).into();
                 } else if let Some(s) = &series {
                     cell.input = s.at(offset, cell.style.format).into();
@@ -730,13 +873,18 @@ impl Picks {
 
     /// Returns false for an ordinary cell, where copying also brings the style.
     pub fn pick(&mut self, sheet: &mut Sheet, p: Pos, input: impl Into<Choice>) -> bool {
-        if !sheet.cell(p).is_some_and(Cell::is_select) {
+        let Some(control) = sheet.cell(p).and_then(Cell::control) else {
             return false;
-        }
+        };
         let input = input.into();
         if matches!(&input, Choice::Text(s) if s.is_empty()) {
             sheet.choose(p, None);
+        } else if control == Control::Checkbox
+            && let Value::Bool(checked) = value::parse_literal(&input.label()).0
+        {
+            sheet.choose(p, Some(&Choice::Bool(checked)));
         } else {
+            // Invalid checkbox input has no matching list and is rejected in apply.
             self.values.insert(p, input);
         }
         true
@@ -805,6 +953,27 @@ enum Mark {
 }
 
 impl Calc {
+    pub fn checkbox(&self, p: Pos) -> Option<bool> {
+        let c = self.values.get(&p)?;
+        match (&c.widget, &c.value) {
+            (Widget::Checkbox, Value::Bool(checked)) => Some(*checked),
+            _ => None,
+        }
+    }
+
+    pub fn bar(&self, p: Pos) -> Option<f64> {
+        let c = self.values.get(&p)?;
+        match (&c.widget, &c.value) {
+            (Widget::Bar, Value::Num(ratio)) => Some(*ratio),
+            _ => None,
+        }
+    }
+
+    /// The calculated color. The cell's manual fill and text color stay independent.
+    pub fn tint(&self, p: Pos) -> Option<Tint> {
+        self.values.get(&p)?.tint
+    }
+
     pub fn choices(&self, p: Pos) -> Option<&Choices> {
         self.choices.get(&p)
     }
@@ -818,8 +987,20 @@ impl Calc {
     }
 
     /// Order rows by one column's current values. Empty cells always sort last.
+    #[cfg(any(unix, test))]
     pub fn sort_order(&self, region: Rect, col: u32, descending: bool) -> RowOrder {
-        let mut rows: Vec<_> = (region.min.row..=region.max.row)
+        self.sort_visible(region, col, descending, &Rows::default())
+    }
+
+    pub fn sort_visible(
+        &self,
+        region: Rect,
+        col: u32,
+        descending: bool,
+        visible: &Rows,
+    ) -> RowOrder {
+        let slots = || visible.range(region.min.row, region.max.row + 1);
+        let mut rows: Vec<_> = slots()
             .map(|row| {
                 let p = Pos::new(col, row);
                 let value = self.values.get(&p).map_or(&Value::Empty, |c| &c.value);
@@ -853,9 +1034,9 @@ impl Calc {
                 if descending { order.reverse() } else { order }
             })
         });
-        let mut destination = vec![0; rows.len()];
-        for (i, (from, _, _)) in rows.into_iter().enumerate() {
-            destination[(from - region.min.row) as usize] = region.min.row + i as u32;
+        let mut destination: Vec<_> = (region.min.row..=region.max.row).collect();
+        for (to, (from, _, _)) in slots().zip(rows) {
+            destination[(from - region.min.row) as usize] = to;
         }
         RowOrder {
             region,
@@ -909,13 +1090,7 @@ impl Calc {
                 } else {
                     value::parse_literal(&cell.input).0
                 };
-                self.values.insert(
-                    *p,
-                    Computed {
-                        value,
-                        format: cell.style.format,
-                    },
-                );
+                self.finish(*p, Computed::new(value, Format::Auto), cell.style);
             }
         }
         self.parsed = parsed;
@@ -947,7 +1122,7 @@ impl Calc {
                         }
                         if circular {
                             stack.truncate(depth);
-                            self.finish(p, Value::Err(ErrorKind::Circular), Format::Auto, sheet);
+                            self.finish(p, Computed::error(ErrorKind::Circular), sheet.style(p));
                             marks.insert(p, Mark::Done);
                             stack.pop();
                             continue;
@@ -959,32 +1134,35 @@ impl Calc {
                 }
                 let env = Env {
                     values: &self.values,
+                    sheet,
                     used,
                     at: p,
                     now,
                     seed: &self.seed,
                 };
                 let expr = &formulas[&p].expr;
-                if let Some(args) = expr.choices() {
-                    let cell = &sheet.cells()[&p];
+                let cell = &sheet.cells()[&p];
+                if expr.is_checkbox() {
+                    let checked = matches!(cell.choice.as_deref(), Some(Choice::Bool(true)));
+                    let mut result = Computed::new(Value::Bool(checked), Format::Auto);
+                    result.widget = Widget::Checkbox;
+                    self.finish(p, result, cell.style);
+                } else if let Some(args) = expr.choices() {
                     match lists.resolve(&env, cell, args, picks.get(&p)) {
                         Ok(list) => {
                             // Leave an unpicked cell out of the values map so it counts as blank.
                             let item = list.picked().or(cell.choice.as_deref());
                             if let Some(item) = item {
-                                self.finish(p, item.value(), item.format(), sheet);
+                                let mut result = Computed::new(item.value(), item.format());
+                                result.tint = list.selected.and_then(|i| list.tint(i));
+                                self.finish(p, result, cell.style);
                             }
                             self.choices.insert(p, list);
                         }
-                        Err(e) => self.finish(p, Value::Err(e), Format::Auto, sheet),
+                        Err(e) => self.finish(p, Computed::error(e), cell.style),
                     }
                 } else {
-                    let value = match env.eval(expr) {
-                        Value::Empty => Value::Num(0.0),
-                        v => v,
-                    };
-                    let format = env.format_of(expr);
-                    self.finish(p, value, format, sheet);
+                    self.finish(p, env.compute(expr).zero_if_empty(), cell.style);
                 }
                 marks.insert(p, Mark::Done);
                 stack.pop();
@@ -992,14 +1170,16 @@ impl Calc {
         }
     }
 
-    fn finish(&mut self, p: Pos, value: Value, inferred: Format, sheet: &Sheet) {
-        let chosen = sheet.style(p).format;
-        let format = if chosen == Format::Auto {
-            inferred
-        } else {
-            chosen
-        };
-        self.values.insert(p, Computed { value, format });
+    fn finish(&mut self, p: Pos, mut result: Computed, style: Style) {
+        if style.format != Format::Auto {
+            result.format = style.format;
+        }
+        if let Some(rule) = style.condition
+            && rule.matches(&result.value)
+        {
+            result.tint = Some(rule.tint);
+        }
+        self.values.insert(p, result);
     }
 
     /// What a cell shows.
@@ -1009,13 +1189,16 @@ impl Calc {
         })
     }
 
-    pub fn summary(&self, r: Rect) -> Summary {
+    pub fn summary_where(&self, r: Rect, include: impl Fn(u32) -> bool) -> Summary {
         let mut s = Summary::default();
         for c in r.min.col..=r.max.col {
-            for (_, v) in self
+            for (p, v) in self
                 .values
                 .range(Pos::new(c, r.min.row)..=Pos::new(c, r.max.row))
             {
+                if !include(p.row) {
+                    continue;
+                }
                 match v.value {
                     Value::Num(n) => {
                         s.sum += n;

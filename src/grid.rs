@@ -15,6 +15,7 @@ use rune_kit::{Kit, ScrollBar};
 use crate::actions;
 use crate::app::{App, Hold};
 use crate::edit::Place;
+use crate::engine::filters::Rows;
 use crate::engine::{Calc, Format, HAlign, Pos, Rect, Sheet, Style, Value, col_name, parse, value};
 use crate::theme::{Theme, cell_font, font, icons, text_width};
 
@@ -32,7 +33,7 @@ pub const SCROLLER: &str = "grid-scroll";
 /// Rows and columns drawn past each edge, so a small scroll rebuilds nothing.
 const SPARE: u32 = 6;
 
-/// A half-open range of rows and columns.
+/// A half-open range of sheet coordinates. Frozen columns are drawn separately.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Band {
     pub cols: (u32, u32),
@@ -54,6 +55,22 @@ fn col_at(sheet: &Sheet, x: f32) -> u32 {
     sheet.cols() - 1
 }
 
+/// Pin only whole columns and keep room to work in the scrolling part of a narrow window.
+fn frozen(app: &App) -> (u32, f32) {
+    let sheet = app.sheet();
+    let room = app.viewport[2] - GUTTER - crate::engine::sheet::DEFAULT_COL_WIDTH;
+    let count = sheet.frozen.min(sheet.cols() - 1);
+    let mut width = 0.0;
+    for c in 0..count {
+        let w = sheet.width(c);
+        if width + w > room {
+            return (c, width);
+        }
+        width += w;
+    }
+    (count, width)
+}
+
 /// The first row that scrolls. A header row is drawn with the column letters instead.
 fn first_row(sheet: &Sheet) -> u32 {
     u32::from(sheet.header)
@@ -63,40 +80,42 @@ fn strip_height(sheet: &Sheet) -> f32 {
     HEAD_H + first_row(sheet) as f32 * ROW_H
 }
 
-fn row_at(sheet: &Sheet, y: f32) -> u32 {
-    ((y / ROW_H).floor().max(0.0) as u32 + first_row(sheet)).min(sheet.rows() - 1)
+fn row_index(app: &App, y: f32) -> u32 {
+    ((y / ROW_H) as u32)
+        .saturating_add(first_row(app.sheet()))
+        .min(app.rows.len().saturating_sub(1))
 }
 
-/// The rows and columns that fall in the viewport.
-fn visible(app: &App) -> Band {
+/// Pad in visible rows, then translate the endpoints back to sheet rows.
+fn visible(app: &App, spare: u32) -> Band {
     let sheet = app.sheet();
+    let (fixed, width) = frozen(app);
     let [sx, sy] = app.scroll.get();
     let [_, _, w, h] = app.viewport;
+    let first = first_row(sheet);
+    let rows = if app.rows.len() <= first {
+        (first, first)
+    } else {
+        let start = row_index(app, sy).saturating_sub(spare * 2).max(first);
+        let end = row_index(app, sy + (h - strip_height(sheet)).max(0.0));
+        (
+            app.rows.at(start),
+            app.rows.at((end + spare * 2).min(app.rows.len() - 1)) + 1,
+        )
+    };
     Band {
         cols: (
-            col_at(sheet, sx),
-            col_at(sheet, sx + (w - GUTTER).max(0.0)) + 1,
+            col_at(sheet, sx + width)
+                .saturating_sub(spare / 2)
+                .max(fixed),
+            (col_at(sheet, sx + (w - GUTTER).max(0.0)) + 1 + spare / 2).min(sheet.cols()),
         ),
-        rows: (
-            row_at(sheet, sy),
-            row_at(sheet, sy + (h - strip_height(sheet)).max(0.0)) + 1,
-        ),
+        rows,
     }
 }
 
 pub fn band(app: &App) -> Band {
-    let v = visible(app);
-    let sheet = app.sheet();
-    Band {
-        cols: (
-            v.cols.0.saturating_sub(SPARE / 2),
-            (v.cols.1 + SPARE / 2).min(sheet.cols()),
-        ),
-        rows: (
-            v.rows.0.saturating_sub(SPARE * 2).max(first_row(sheet)),
-            (v.rows.1 + SPARE * 2).min(sheet.rows()),
-        ),
-    }
+    visible(app, SPARE)
 }
 
 fn band_covers(app: &App) -> bool {
@@ -104,7 +123,7 @@ fn band_covers(app: &App) -> bool {
     if !app.has_table() {
         return true;
     }
-    let (v, b) = (visible(app), app.band);
+    let (v, b) = (visible(app, 0), app.band);
     b.cols.0 <= v.cols.0 && v.cols.1 <= b.cols.1 && b.rows.0 <= v.rows.0 && v.rows.1 <= b.rows.1
 }
 
@@ -118,10 +137,19 @@ pub fn arrow(key: &Key) -> Option<(i32, i32)> {
     }
 }
 
-pub fn step(sheet: &Sheet, p: Pos, (dc, dr): (i32, i32)) -> Pos {
-    let to =
-        |at: u32, d: i32, n: u32| (i64::from(at) + i64::from(d)).clamp(0, i64::from(n) - 1) as u32;
-    Pos::new(to(p.col, dc, sheet.cols()), to(p.row, dr, sheet.rows()))
+pub fn step(app: &App, p: Pos, (dc, dr): (i32, i32)) -> Pos {
+    let col = p.col.saturating_add_signed(dc).min(app.sheet().cols() - 1);
+    if app.rows.len() == 0 {
+        return Pos::new(col, p.row);
+    }
+    // A row hidden by the last edit already indexes the next visible row.
+    let dr = if dr > 0 && !app.rows.visible(p.row) {
+        dr - 1
+    } else {
+        dr
+    };
+    let index = app.rows.index(p.row).saturating_add_signed(dr);
+    Pos::new(col, app.rows.at(index.min(app.rows.len() - 1)))
 }
 
 /// Scrolls just far enough to show a cell.
@@ -141,21 +169,27 @@ pub fn reveal(app: &mut App, p: Pos, tx: &mut Tx) {
     // Room past the cell for the fill handle, which hangs 6pt over its corner. The last row and
     // column have no handle, and nothing to scroll past.
     let hang = |at: u32, n: u32| if at + 1 < n { 6.0 } else { 0.0 };
-    let x0 = col_x(sheet, p.col);
-    let x = nudge(
-        sx,
-        x0,
-        x0 + sheet.width(p.col) + hang(p.col, sheet.cols()),
-        w - GUTTER,
-    );
-    let y = match p.row.checked_sub(first_row(sheet)) {
-        Some(r) => nudge(
+    let (fixed, width) = frozen(app);
+    let x = if p.col < fixed || matches!(app.hold, Some(Hold::Rows)) {
+        sx
+    } else {
+        let x0 = col_x(sheet, p.col) - width;
+        nudge(
+            sx,
+            x0,
+            x0 + sheet.width(p.col) + hang(p.col, sheet.cols()),
+            w - GUTTER - width,
+        )
+    };
+    let index = app.rows.index(p.row);
+    let y = match index.checked_sub(first_row(sheet)) {
+        Some(r) if !matches!(app.hold, Some(Hold::Columns)) => nudge(
             sy,
             r as f32 * ROW_H,
-            (r + 1) as f32 * ROW_H + hang(p.row, sheet.rows()),
+            (r + 1) as f32 * ROW_H + hang(index, app.rows.len()),
             h - strip_height(sheet),
         ),
-        None => sy,
+        _ => sy,
     };
     if [x, y] != [sx, sy] {
         app.scroll.set([x, y]);
@@ -180,12 +214,24 @@ fn cell_at(app: &App, x: f32, y: f32, from: Zone) -> Pos {
     let [vx, vy, ..] = app.viewport;
     let [sx, sy] = app.scroll.get();
     let top = strip_height(sheet);
-    let row = if sheet.header && y - vy < top && (from == Zone::Strip || sy == 0.0) {
+    let (_, width) = frozen(app);
+    let x = x - vx - GUTTER;
+    let x = if (0.0..width).contains(&x) {
+        x
+    } else if x < 0.0 && sx > 0.0 {
+        // A drag into the gutter can scroll all the way back to the first movable column.
+        width + (x + sx).max(0.0)
+    } else {
+        x + sx
+    };
+    let row = if app.rows.len() == 0
+        || (sheet.header && y - vy < top && (from == Zone::Strip || sy == 0.0))
+    {
         0
     } else {
-        row_at(sheet, y - vy - top + sy)
+        app.rows.at(row_index(app, y - vy - top + sy))
     };
-    Pos::new(col_at(sheet, x - vx - GUTTER + sx), row)
+    Pos::new(col_at(sheet, x), row)
 }
 
 fn pointer(app: &mut App, d: &mut Drag, tx: &mut Tx, zone: Zone) {
@@ -274,14 +320,15 @@ fn pointer(app: &mut App, d: &mut Drag, tx: &mut Tx, zone: Zone) {
 fn follow(app: &mut App, d: &Drag, p: Pos, tx: &mut Tx) {
     let [x, y, w, h] = app.viewport;
     let [px, py] = d.window;
-    let outside = px < x + GUTTER || px > x + w || py < y + strip_height(app.sheet()) || py > y + h;
-    let to = match app.hold {
-        Some(Hold::Columns) => Pos::new(p.col, visible(app).rows.0),
-        Some(Hold::Rows) => Pos::new(visible(app).cols.0, p.row),
-        _ => p,
+    let across = px < x + GUTTER || px > x + w;
+    let down = py < y + strip_height(app.sheet()) || py > y + h;
+    let outside = match app.hold {
+        Some(Hold::Columns) => across,
+        Some(Hold::Rows) => down,
+        _ => across || down,
     };
     if outside {
-        reveal(app, to, tx);
+        reveal(app, p, tx);
         tx.drag_repeat_after(std::time::Duration::from_millis(40));
     }
 }
@@ -327,7 +374,7 @@ fn fill_drag(app: &mut App, d: &mut Drag, tx: &mut Tx) {
                 && dst != src
                 && !d.cancelled
             {
-                app.change(tx, |s| s.fill(src, dst));
+                app.fill_selection(src, dst, tx);
                 app.select(dst.min, dst.max);
             }
         }
@@ -375,7 +422,9 @@ fn fitted_width(app: &App, col: u32) -> f32 {
         .into_iter()
         .map(|p| {
             let w = text_width(&app.calc.display(sheet, p), sheet.style(p).bold);
-            if app.calc.choices(p).is_some() {
+            if app.calc.bar(p).is_some() {
+                w.max(34.0) + 56.0
+            } else if app.calc.choices(p).is_some() {
                 w.max(text_width("Select…", false)) + PICKER_W - PAD
             } else {
                 w
@@ -413,7 +462,7 @@ fn context_menu(app: &mut App, at: PointerPress, tx: &mut Tx, zone: Zone) {
 #[derive(Default)]
 pub struct References {
     ranges: Vec<(Rect, Color)>,
-    spans: Rc<[ColorSpan]>,
+    pub(crate) spans: Rc<[ColorSpan]>,
 }
 
 impl References {
@@ -448,18 +497,25 @@ impl References {
     }
 }
 
-/// Which rows a layer of cells shows, and where its first one sits.
+/// One intersection of scrolling or frozen columns with the body or header row.
 #[derive(Clone, Copy)]
 struct Layer<'a> {
+    cols: (u32, u32),
+    frozen: u32,
     rows: (u32, u32),
-    /// The row at y = 0 and the y it starts at.
+    order: &'a Rows,
+    /// The first visible row index and the y it starts at.
     origin: (u32, f32),
     refs: &'a References,
 }
 
 impl Layer<'_> {
+    fn pinned(&self) -> bool {
+        self.cols.0 < self.frozen
+    }
+
     fn y(&self, row: u32) -> f32 {
-        (f64::from(row) - f64::from(self.origin.0)) as f32 * ROW_H + self.origin.1
+        (self.order.index(row) as f32 - self.origin.0 as f32) * ROW_H + self.origin.1
     }
 }
 
@@ -468,27 +524,31 @@ fn boxed(app: &App, layer: Layer, r: Rect) -> El {
     let x = col_x(sheet, r.min.col);
     let w = col_x(sheet, r.max.col + 1) - x;
     // Keep the top border above the visible rows when a range starts in the pinned row.
-    let top = r.min.row.max(layer.rows.0.saturating_sub(1));
-    el().absolute(x, layer.y(top))
-        .size(w, layer.y(r.max.row + 1) - layer.y(top))
+    let top = layer.y(r.min.row).max(layer.y(layer.rows.0) - ROW_H);
+    el().absolute(x, top)
+        .size(w, layer.y(r.max.row + 1) - top)
         .inert()
 }
 
-/// Whether any of `r` is in the layer's rows.
+/// A selection or reference spanning only hidden rows has no outline.
 fn meets(layer: Layer, r: Rect) -> bool {
-    r.min.row < layer.rows.1 && r.max.row >= layer.rows.0
+    r.min.col < layer.cols.1
+        && r.max.col >= layer.cols.0
+        && layer.order.index(r.min.row.max(layer.rows.0))
+            < layer.order.index((r.max.row + 1).min(layer.rows.1))
 }
 
-/// Fills, text, ruling, selection and editor for one layer's rows. The header row and the
-/// scrolling body are each a layer.
+/// Fills, text, ruling, selection and editor for one layer.
 fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     let sheet = app.sheet();
-    let Band { cols, .. } = app.band;
+    let Layer {
+        cols, rows, order, ..
+    } = layer;
     let (x0, x1) = (col_x(sheet, cols.0), col_x(sheet, cols.1));
     let (y0, y1) = (layer.y(layer.rows.0), layer.y(layer.rows.1));
     let mut out = Vec::new();
 
-    for row in layer.rows.0..layer.rows.1 {
+    for row in order.range(rows.0, rows.1) {
         out.push(
             el().absolute(x0, layer.y(row + 1) - hair)
                 .size(x1 - x0, hair)
@@ -505,14 +565,26 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     let can_point = app.can_point();
     let mut texts = Vec::new();
     let mut x = x0;
+    let contiguous = order.index(rows.1) - order.index(rows.0) == rows.1 - rows.0;
     for c in cols.0..cols.1 {
         let w = sheet.width(c);
-        for (p, cell) in sheet
+        // A sparse filter can span thousands of filled but hidden cells between two matches.
+        // Keep the ordinary, contiguous case a single tree lookup per column.
+        let mut all = sheet
             .cells()
-            .range(Pos::new(c, layer.rows.0)..Pos::new(c, layer.rows.1))
-        {
+            .range(Pos::new(c, rows.0)..Pos::new(c, rows.1));
+        let mut matches = order
+            .range(rows.0, rows.1)
+            .filter_map(|row| sheet.cells().get_key_value(&Pos::new(c, row)));
+        let cells: &mut dyn Iterator<Item = _> = if contiguous { &mut all } else { &mut matches };
+        for (p, cell) in cells {
             let y = layer.y(p.row);
-            if let Some(tint) = cell.style.fill {
+            let fill = if editing == Some(*p) {
+                cell.style.fill
+            } else {
+                displayed_style(&app.calc, *p, cell.style).fill
+            };
+            if let Some(tint) = fill {
                 out.push(
                     el().absolute(x - hair, y - hair)
                         .size(w + hair, ROW_H + hair)
@@ -521,6 +593,27 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
             }
             if !cell.input.is_empty() && editing != Some(*p) {
                 texts.push(CellText::new(sheet, &app.calc, editing, *p, x).view(t, y));
+                if let Some(checked) = app.calc.checkbox(*p)
+                    && !can_point
+                {
+                    let p = *p;
+                    texts.push(
+                        el().key(format!("check-{p}"))
+                            .role("checkbox")
+                            .label(format!("Checkbox in {p}"))
+                            .checked(checked)
+                            .absolute(x + (w - 24.0) / 2.0, y + 1.0)
+                            .size(24.0, 24.0)
+                            .radius(5.0)
+                            .hover(t.hover)
+                            .press(t.press)
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.settle(tx);
+                                s.select(p, p);
+                                s.toggle_checkbox(p, tx);
+                            }),
+                    );
+                }
                 if let Some(list) = app.calc.choices(*p)
                     && !can_point
                 {
@@ -545,27 +638,33 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
         }
         x += w;
     }
-    // Long text entered left of the view still runs into it.
-    for row in layer.rows.0..layer.rows.1 {
-        let before = sheet
-            .cells()
-            .range(Pos::new(0, row)..Pos::new(cols.0, row))
-            .next_back()
-            .is_some();
-        if before
-            && sheet.input(Pos::new(cols.0, row)).is_empty()
-            && let Some(p) = (0..cols.0)
-                .rev()
-                .map(|c| Pos::new(c, row))
-                .find(|p| !sheet.input(*p).is_empty())
-        {
-            texts.push(
-                CellText::new(sheet, &app.calc, editing, p, col_x(sheet, p.col))
-                    .view(t, layer.y(row)),
-            );
+    // Long text entered left of the view can still run into it, up to the frozen divider.
+    if cols.0 > layer.frozen {
+        for row in order.range(rows.0, rows.1) {
+            let before = sheet
+                .cells()
+                .range(Pos::new(layer.frozen, row)..Pos::new(cols.0, row))
+                .next_back()
+                .is_some();
+            if before
+                && sheet.input(Pos::new(cols.0, row)).is_empty()
+                && let Some(p) = (layer.frozen..cols.0)
+                    .rev()
+                    .map(|c| Pos::new(c, row))
+                    .find(|p| !sheet.input(*p).is_empty())
+                && editing != Some(p)
+            {
+                texts.push(
+                    CellText::new(sheet, &app.calc, editing, p, col_x(sheet, p.col))
+                        .view(t, layer.y(row)),
+                );
+            }
         }
     }
     out.extend(texts);
+    if layer.pinned() {
+        out.push(el().absolute(x1 - 1.0, y0).size(1.0, y1 - y0).fill(t.edge));
+    }
     let marks = marks(app, t, layer);
     if sheet.header && layer.rows.0 == 0 {
         // Clip a range that continues into the scrolling rows, leaving the editor free
@@ -585,8 +684,45 @@ fn layer(app: &App, t: &Theme, hair: f32, layer: Layer) -> Vec<El> {
     } else {
         out.extend(marks);
     }
+    if layer.pinned() {
+        // Text and ranges stop at the divider. Let the editor and handle extend past it.
+        out = vec![
+            el().absolute(0.0, 0.0)
+                .size(x1, y1)
+                .clip_fade_x(0.0)
+                .children(out),
+        ];
+    }
+    if let Some(p) = handle_corner(app)
+        && (cols.0..cols.1).contains(&p.col)
+    {
+        let at = (col_x(sheet, p.col + 1), layer.y(p.row + 1));
+        if sheet.header && p.row == 0 && rows.0 > 0 {
+            // The bottom of a handle on the header stays pinned under its divider.
+            out.push(
+                fill_handle(t, at)
+                    .key("fill-handle-below")
+                    .sticky_top(strip_height(sheet) - 7.5),
+            );
+        } else if sheet.header && p.row == 0 {
+            out.push(
+                el().absolute(at.0 - 8.0, at.1 - 8.0)
+                    .size(14.0, 8.0)
+                    .clip_soft(0.0)
+                    .child(
+                        fill_handle(t, (8.0, 8.0))
+                            .key("fill-handle")
+                            .label("Fill handle"),
+                    ),
+            );
+        } else if (rows.0..rows.1).contains(&p.row) {
+            out.push(fill_handle(t, at).key("fill-handle").label("Fill handle"));
+        }
+    }
     if let Some(e) = &app.editing
-        && (layer.rows.0..layer.rows.1).contains(&e.pos.row)
+        && (e.pos.col < layer.frozen) == layer.pinned()
+        && (rows.0..rows.1).contains(&e.pos.row)
+        && order.visible(e.pos.row)
     {
         out.push(editor(app, t, layer, e.pos, e.place));
         if e.place == Place::Picker {
@@ -635,6 +771,28 @@ fn placeholder(sheet: &Sheet, p: Pos, x: f32, y: f32) -> El {
         .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, zone))
 }
 
+/// Apply computed colours at paint time. A bar takes the colour on its track
+/// instead of filling the cell. Fixed fills need contrasting text.
+fn displayed_style(calc: &Calc, p: Pos, mut style: Style) -> Style {
+    if let Some(tint) = calc.tint(p) {
+        if calc.bar(p).is_some() {
+            style.color = Some(tint);
+        } else {
+            style.fill = Some(tint);
+            style.color = tint.fixed().is_none().then_some(tint);
+        }
+    }
+    style
+}
+
+/// An owned snapshot can also be painted on the agent's thread.
+#[derive(Clone)]
+enum Drawing {
+    Spark(Vec<f64>),
+    Checkbox(bool),
+    Bar(f64),
+}
+
 /// The same text, alignment and room to spill into for the window and a screenshot.
 #[derive(Clone)]
 struct CellText {
@@ -645,7 +803,7 @@ struct CellText {
     error: bool,
     /// A picker reserves the end of the cell for a chevron or a warning.
     picker: Option<bool>,
-    spark: Option<Vec<f64>>,
+    drawing: Option<Drawing>,
     x: f32,
     w: f32,
 }
@@ -653,7 +811,7 @@ struct CellText {
 impl CellText {
     fn new(sheet: &Sheet, calc: &Calc, editing: Option<Pos>, p: Pos, x: f32) -> Self {
         let w = sheet.width(p.col);
-        let style = sheet.style(p);
+        let style = displayed_style(calc, p, sheet.style(p));
         let computed = calc.values().get(&p);
         let value = computed.map_or(&Value::Empty, |c| &c.value);
         let mut shown = calc.display(sheet, p);
@@ -663,11 +821,13 @@ impl CellText {
             Value::Bool(_) | Value::Err(_) => HAlign::Center,
             _ => HAlign::Left,
         });
-        let spark = match value {
-            Value::Spark(ns) => Some(ns.to_vec()),
+        let drawing = match value {
+            Value::Spark(ns) => Some(Drawing::Spark(ns.to_vec())),
+            Value::Bool(_) => calc.checkbox(p).map(Drawing::Checkbox),
+            Value::Num(_) => calc.bar(p).map(Drawing::Bar),
             _ => None,
         };
-        let need = if spark.is_some() {
+        let need = if matches!(drawing, Some(Drawing::Spark(_) | Drawing::Checkbox(_))) {
             0.0
         } else {
             text_width(&shown, style.bold)
@@ -714,7 +874,7 @@ impl CellText {
             align,
             error: matches!(value, Value::Err(_)),
             picker,
-            spark,
+            drawing,
             x,
             w,
         }
@@ -728,7 +888,7 @@ impl CellText {
             align,
             error,
             picker,
-            spark: series,
+            drawing,
             x,
             w,
         } = self;
@@ -737,7 +897,63 @@ impl CellText {
             (_, Some(tint)) => t.ink(tint),
             _ => t.text_on(style.fill),
         };
-        if let Some(ns) = series {
+        if let Some(Drawing::Checkbox(checked)) = drawing {
+            let face = el().size(15.0, 15.0).center().radius(4.0);
+            let face = if checked {
+                face.fill(t.accent)
+                    .child(icon(&icons::CHECK, 14.0).color(t.on_accent))
+            } else {
+                face.fill(t.bg).border(1.0, t.faint)
+            };
+            return el()
+                .key(p.to_string())
+                .label(shown)
+                .absolute(x, y)
+                .size(w, ROW_H)
+                .center()
+                .inert()
+                .child(face);
+        }
+        if let Some(Drawing::Bar(ratio)) = drawing {
+            let color = style.color.map_or(t.accent, |c| t.ink(c));
+            let label = if style.color.is_some_and(|c| c.fixed().is_some()) {
+                t.text_on(style.fill)
+            } else {
+                ink
+            };
+            let mut e = el()
+                .key(p.to_string())
+                .label(shown.clone())
+                .absolute(x, y)
+                .size(w, ROW_H)
+                .inert();
+            // Always leave the actual value readable, even above 100% or in narrow columns.
+            let room = w - 2.0 * PAD - text_width(&shown, style.bold).max(34.0) - 5.0;
+            if room >= 12.0 {
+                e = e.child(
+                    el().absolute(PAD, 10.0)
+                        .size(room, 6.0)
+                        .radius(2.0)
+                        .fill(t.text_on(style.fill).alpha(0.10))
+                        .child(
+                            el().size(room * ratio.clamp(0.0, 1.0) as f32, 6.0)
+                                .radius(2.0)
+                                .fill(color),
+                        ),
+                );
+            }
+            return e.child(
+                text(shown)
+                    .font(cell_font(style.bold, style.italic))
+                    .color(label)
+                    .size(w, ROW_H)
+                    .px(PAD)
+                    .align(Align::End)
+                    .align_y(Align::Center)
+                    .truncate(),
+            );
+        }
+        if let Some(Drawing::Spark(ns)) = drawing {
             let ink = if style.color.is_none() && style.fill.is_none() {
                 t.accent
             } else {
@@ -867,35 +1083,20 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
         }
         return out;
     }
-    let handle = handle_corner(app).map(|p| (col_x(app.sheet(), p.col + 1), layer.y(p.row + 1)));
-    // A handle on the frozen header row hangs below it: `view` draws the top over the header's
-    // divider, and the body draws the rest, pinned under the header as the rows scroll.
-    let frozen = app.sheet().header && r.max.row == 0;
-    if frozen
-        && layer.rows.0 > 0
-        && let Some(at) = handle
-    {
-        out.push(
-            fill_handle(t, at)
-                .key("fill-handle-below")
-                .sticky_top(strip_height(app.sheet()) - 7.5),
-        );
-    }
-    if !meets(layer, r) {
-        return out;
-    }
-    if !r.is_single() {
-        out.push(
-            boxed(app, layer, r)
-                .key("range")
-                .fill(t.accent.alpha(if t.dark { 0.16 } else { 0.09 })),
-        );
-        if (layer.rows.0..layer.rows.1).contains(&sel.active.row) {
-            let one = boxed(app, layer, Rect::cell(sel.active));
-            out.push(one.key("active").border(1.0, t.accent.alpha(0.6)));
+    if meets(layer, r) {
+        if !r.is_single() {
+            out.push(
+                boxed(app, layer, r)
+                    .key("range")
+                    .fill(t.accent.alpha(if t.dark { 0.16 } else { 0.09 })),
+            );
+            if meets(layer, Rect::cell(sel.active)) {
+                let one = boxed(app, layer, Rect::cell(sel.active));
+                out.push(one.key("active").border(1.0, t.accent.alpha(0.6)));
+            }
         }
+        out.push(boxed(app, layer, r).key("selection").border(1.0, t.accent));
     }
-    out.push(boxed(app, layer, r).key("selection").border(1.0, t.accent));
     if let Some(Hold::Fill(dst)) = app.hold
         && meets(layer, dst)
     {
@@ -906,12 +1107,6 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
                 .border(1.0, t.accent),
         );
     }
-    if !frozen
-        && (layer.rows.0..layer.rows.1).contains(&r.max.row)
-        && let Some(at) = handle
-    {
-        out.push(fill_handle(t, at).key("fill-handle").label("Fill handle"));
-    }
     out
 }
 
@@ -920,7 +1115,7 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
 fn handle_corner(app: &App) -> Option<Pos> {
     let r = app.sel().rect();
     let whole = r.max.row + 1 == app.sheet().rows() || r.max.col + 1 == app.sheet().cols();
-    (app.editing.is_none() && !whole).then_some(r.max)
+    (app.editing.is_none() && !whole && app.rows.visible(r.max.row)).then_some(r.max)
 }
 
 /// A small dot in a larger target, centred on the selection's bottom-right corner at `(x, y)`.
@@ -972,7 +1167,12 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
     let w = if place == Place::Picker {
         w
     } else {
-        let edge = app.scroll.get()[0] + app.viewport[2] - GUTTER - 8.0;
+        let sx = if layer.pinned() {
+            0.0
+        } else {
+            app.scroll.get()[0]
+        };
+        let edge = sx + app.viewport[2] - GUTTER - 8.0;
         let want = text_width(&app.input.text, style.bold) + 2.0 * PAD + 16.0;
         want.min(edge - x).max(w)
     };
@@ -1030,22 +1230,69 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         .child(layer.refs.highlight(field))
 }
 
-fn letters(app: &App, t: &Theme) -> Vec<El> {
+fn letters(app: &App, t: &Theme, cols: (u32, u32)) -> Vec<El> {
     let sheet = app.sheet();
     let sel = app.sel().rect();
     let mut out = Vec::new();
-    let mut x = col_x(sheet, app.band.cols.0);
-    for c in app.band.cols.0..app.band.cols.1 {
+    let mut x = col_x(sheet, cols.0);
+    for c in cols.0..cols.1 {
         let w = sheet.width(c);
         let on = (sel.min.col..=sel.max.col).contains(&c);
-        out.push(
-            heading(t, on, col_name(c))
-                .key(format!("col-{c}"))
-                .label(format!("Column {}", col_name(c)))
-                .absolute(x, 0.0)
-                .size(w, HEAD_H),
-        );
+        let mut letter = el()
+            .key(format!("col-{c}"))
+            .label(format!("Column {}", col_name(c)))
+            .absolute(x, 0.0)
+            .size(w, HEAD_H)
+            .hover_group()
+            .child(heading(t, on, col_name(c)).size(w, HEAD_H));
         x += w;
+        // Leave the central label for column selection and the last 5pt for resizing.
+        let filtered = sheet.filters.contains_key(&c);
+        if w >= 56.0
+            && (filtered
+                || sheet
+                    .cells()
+                    .range(Pos::new(c, 0)..Pos::new(c + 1, 0))
+                    .next()
+                    .is_some())
+        {
+            let label = if filtered {
+                format!("Edit filter for column {}", col_name(c))
+            } else {
+                format!("Filter column {}", col_name(c))
+            };
+            let button = el()
+                .key(format!("filter-{c}"))
+                .role("button")
+                .label(label.clone())
+                .help(label)
+                .focusable(true)
+                .has_popup(rune::HasPopup::Dialog)
+                .absolute(w - 26.0, 2.0)
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .child(icon(&icons::FILTER, 14.0).color(if filtered {
+                    t.on_accent
+                } else {
+                    t.muted
+                }))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.open_filter(c, tx));
+            letter = letter.child(if filtered {
+                button
+                    .fill(t.accent)
+                    .hover(t.accent.alpha(0.9))
+                    .press(t.accent.alpha(0.8))
+            } else {
+                let button = button.hover(t.hover).press(t.press);
+                if on {
+                    button
+                } else {
+                    button.group_opacity(0.0, 1.0)
+                }
+            });
+        }
+        out.push(letter);
         out.push(
             el().key(format!("resize-{c}"))
                 .absolute(x - 5.0, 0.0)
@@ -1087,31 +1334,72 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El
     let sheet = app.sheet();
     let sel = app.sel().rect();
     let (width, top) = (col_x(sheet, sheet.cols()), strip_height(sheet));
-    let height = (sheet.rows() - first_row(sheet)) as f32 * ROW_H;
+    let height = app.rows.len().saturating_sub(first_row(sheet)) as f32 * ROW_H;
+    let (fixed, fixed_width) = frozen(app);
     let rule = |x: f32, y: f32, w: f32, h: f32, c: Color| el().absolute(x, y).size(w, h).fill(c);
 
-    let body = el()
-        .key("cells")
-        .role("grid")
-        .label("Cells")
-        .absolute(GUTTER, 0.0)
-        .size(width, height)
-        .cursor(Cursor::Default)
-        .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, Zone::Body))
-        .on_secondary_press(|s: &mut App, at, tx| context_menu(s, at, tx, Zone::Body))
-        .children(layer(
-            app,
-            t,
-            hair,
-            Layer {
-                rows: app.band.rows,
-                origin: (first_row(sheet), 0.0),
-                refs,
-            },
-        ));
+    let mut rows = el().key("rows").size(GUTTER + width, height);
+    let mut head = el()
+        .key("head")
+        .size(GUTTER + width, top)
+        .fill(if sheet.header { t.bg } else { t.header })
+        .sticky_top(0.0)
+        .child(rule(0.0, 0.0, GUTTER + width, HEAD_H, t.header));
 
-    let numbers = (app.band.rows.0..app.band.rows.1).map(|r| {
-        let y = (r - first_row(sheet)) as f32 * ROW_H;
+    // Both panes share the sheet coordinate system. Rune moves the pinned pane and
+    // its hit targets together, even on scroll frames that don't rebuild the view.
+    let scrolling = (app.band.cols.0.max(fixed), app.band.cols.1);
+    let pinned = (fixed > 0).then_some(((0, fixed), fixed_width));
+    for (cols, w) in std::iter::once((scrolling, width)).chain(pinned) {
+        let body = Layer {
+            cols,
+            frozen: fixed,
+            rows: app.band.rows,
+            order: &app.rows,
+            origin: (first_row(sheet), 0.0),
+            refs,
+        };
+        let mut cells = el()
+            .absolute(GUTTER, 0.0)
+            .size(w, height)
+            .cursor(Cursor::Default)
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, Zone::Body))
+            .on_secondary_press(|s: &mut App, at, tx| context_menu(s, at, tx, Zone::Body));
+        let mut strip = el()
+            .absolute(GUTTER, 0.0)
+            .size(w, top)
+            .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, Zone::Strip))
+            .on_secondary_press(|s: &mut App, at, tx| context_menu(s, at, tx, Zone::Strip));
+        if body.pinned() {
+            cells = cells.key("frozen-cells").sticky_left(GUTTER).fill(t.bg);
+            strip = strip
+                .key("frozen-strip")
+                .sticky_left(GUTTER)
+                .fill(t.bg)
+                .child(rule(0.0, 0.0, w, HEAD_H, t.header))
+                .child(rule(w - 1.0, 0.0, 1.0, HEAD_H, t.edge));
+        } else {
+            cells = cells.key("cells").role("grid").label("Cells");
+            strip = strip.key("strip");
+        }
+        rows = rows.child(cells.children(layer(app, t, hair, body)));
+        strip =
+            strip
+                .children(letters(app, t, cols))
+                .child(rule(0.0, HEAD_H - hair, w, hair, t.edge));
+        if sheet.header {
+            let header = Layer {
+                rows: (0, 1),
+                origin: (0, HEAD_H),
+                ..body
+            };
+            strip = strip.children(layer(app, t, hair, header));
+        }
+        head = head.child(strip);
+    }
+
+    let numbers = app.rows.range(app.band.rows.0, app.band.rows.1).map(|r| {
+        let y = (app.rows.index(r) - first_row(sheet)) as f32 * ROW_H;
         let on = (sel.min.row..=sel.max.row).contains(&r);
         heading(t, on, (r + 1).to_string())
             .key(format!("row-{r}"))
@@ -1129,22 +1417,6 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El
         .children(numbers)
         .child(rule(GUTTER - hair, 0.0, hair, height, t.edge));
 
-    let mut strip = el()
-        .key("strip")
-        .absolute(GUTTER, 0.0)
-        .size(width, top)
-        .on_drag(|s: &mut App, d: &mut Drag, tx: &mut Tx| pointer(s, d, tx, Zone::Strip))
-        .on_secondary_press(|s: &mut App, at, tx| context_menu(s, at, tx, Zone::Strip))
-        .children(letters(app, t))
-        .child(rule(0.0, HEAD_H - hair, width, hair, t.edge));
-    if sheet.header {
-        let head = Layer {
-            rows: (0, 1),
-            origin: (0, HEAD_H),
-            refs,
-        };
-        strip = strip.children(layer(app, t, hair, head));
-    }
     let mut corner = el()
         .key("corner")
         .label("Select all")
@@ -1165,45 +1437,12 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El
     }
     corner = corner.child(rule(0.0, top - hair, GUTTER, hair, t.edge));
 
-    let mut head = el()
-        .key("head")
-        .size(GUTTER + width, top)
-        .fill(if sheet.header { t.bg } else { t.header })
-        .sticky_top(0.0)
-        .child(
-            el().absolute(0.0, 0.0)
-                .size(GUTTER + width, HEAD_H)
-                .fill(t.header),
-        )
-        .child(strip);
-    // The top of a handle on the header row, over the divider and under the corner.
-    if sheet.header
-        && let Some(p) = handle_corner(app).filter(|p| p.row == 0)
-    {
-        let x = GUTTER + col_x(sheet, p.col + 1);
-        head = head.child(
-            el().absolute(x - 8.0, top - 8.0)
-                .size(14.0, 8.0)
-                .clip_soft(0.0)
-                .child(
-                    fill_handle(t, (8.0, 8.0))
-                        .key("fill-handle")
-                        .label("Fill handle"),
-                ),
-        );
-    }
-
     let content = col()
         .key("sheet")
         .w(GUTTER + width)
         .h(top + height)
         .child(head.child(corner))
-        .child(
-            el().key("rows")
-                .size(GUTTER + width, height)
-                .child(body)
-                .child(gutter),
-        )
+        .child(rows.child(gutter))
         .on_layout_tx(|s: &mut App, _, tx| {
             if band_covers(s) {
                 tx.live_only();
@@ -1224,10 +1463,11 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El
         .min_h(0.0)
         .scroll_xy()
         .on_scroll_offset(move |at| scroll.set([at.offset[0].max(0.0), at.offset[1].max(0.0)]))
-        .on_layout_tx(|s: &mut App, r, tx| {
+        .on_layout_tx(move |s: &mut App, r, tx| {
             let same = s.viewport == r;
+            let toolbar = (s.viewport[2] >= 600.0) == (r[2] >= 600.0);
             s.viewport = r;
-            if same || band_covers(s) {
+            if same || !s.has_table() || (toolbar && fixed == frozen(s).0 && band_covers(s)) {
                 tx.live_only();
             } else {
                 s.band = band(s);
@@ -1235,4 +1475,125 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El
         })
         .child(content)
         .scroll_bars_xy(kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::filters::Filter;
+    use rune::{Env, prefs::Prefs};
+
+    fn filtered() -> App {
+        let mut app = App::with(Prefs::memory());
+        let mut sheet = Sheet::default();
+        sheet.header = true;
+        sheet.frozen = 2;
+        sheet.set_width(0, 90.0);
+        sheet.enter(Pos::new(0, 0), "Group");
+        sheet.enter(Pos::new(0, 2), "keep");
+        sheet.enter(Pos::new(0, 5), "hide");
+        sheet.enter(Pos::new(0, 500), "keep");
+        sheet.enter(Pos::new(6, 500), "other");
+        sheet.enter(Pos::new(8, 500), "42");
+        sheet.filters.insert(0, Filter::Text("keep".into()));
+        app.doc_mut().sheet = sheet;
+        app.recalc();
+        app.band = band(&app);
+        app
+    }
+
+    #[test]
+    fn movement_and_overscan_skip_hidden_rows() {
+        let mut app = filtered();
+        assert_eq!(step(&app, Pos::new(0, 0), (0, 2)), Pos::new(0, 500));
+        assert_eq!(step(&app, Pos::new(0, 500), (0, -1)), Pos::new(0, 2));
+        assert_eq!(step(&app, Pos::new(0, 5), (0, 1)), Pos::new(0, 500));
+        assert_eq!(app.band.rows.0, 2);
+        assert!(app.band.rows.1 > 500);
+        app.doc_mut().sheet.header = false;
+        app.recalc();
+        assert_eq!(step(&app, Pos::new(0, 2), (0, -1)), Pos::new(0, 2));
+        assert_eq!(cell_at(&app, GUTTER, HEAD_H, Zone::Body), Pos::new(0, 2));
+        app.viewport[2] = GUTTER + 220.0;
+        assert_eq!(frozen(&app), (1, 90.0));
+        app.viewport[2] = GUTTER + 150.0;
+        assert_eq!(frozen(&app), (0, 0.0));
+    }
+
+    #[test]
+    fn frozen_columns_follow_filtered_rows_across_both_scroll_axes() {
+        let mut rt = crate::build(filtered).headless_runtime((1180.0, 760.0), Env::new(false, 2.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let label = rt.find("col-0").unwrap();
+        let button = rt.find("filter-0").unwrap();
+        let sx = col_x(rt.state.sheet(), 8) - col_x(rt.state.sheet(), 2);
+        rt.update(|_, tx| tx.scroll_to_instant(SCROLLER, sx, ROW_H));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.find("col-0"), Some(label));
+        assert_eq!(rt.find("filter-0"), Some(button));
+        assert!(rt.find("row-5").is_none());
+        assert!(rt.find("A6").is_none());
+        assert!(rt.find("cells/A501").is_none());
+        let pinned = rt.find("A501").unwrap();
+        let moving = rt.find("I501").unwrap();
+        assert_eq!(pinned, (label.0, label.1 + (HEAD_H + 3.0 * ROW_H) / 2.0));
+        assert_eq!(pinned.1, moving.1);
+        assert_eq!(
+            cell_at(&rt.state, moving.0, moving.1, Zone::Body),
+            Pos::new(8, 500)
+        );
+        rt.click("A501");
+        assert_eq!(rt.state.sel().active, Pos::new(0, 500));
+        rt.update(|s, tx| s.begin_edit(Place::Cell, None, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.find("editor"), Some(pinned));
+        assert_eq!(rt.state.scroll.get(), [sx, ROW_H]);
+        // G's unfiltered button sits directly beneath A's filtered button.
+        assert_eq!(rt.find("filter-6"), Some(button));
+        rt.click("filter-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("clear-filter").is_some());
+        rt.update(|s, tx| reveal(s, Pos::new(2, 500), tx));
+        assert_eq!(rt.state.scroll.get(), [0.0, ROW_H]);
+    }
+
+    #[test]
+    fn the_frozen_divider_leaves_both_drag_targets_usable() {
+        let mut rt = crate::build(filtered).headless_runtime((1180.0, 760.0), Env::new(false, 2.0));
+        rt.update(|s, tx| {
+            s.change(tx, |sheet| {
+                sheet.filters.clear();
+                sheet.enter(Pos::new(1, 0), "Monday");
+            });
+            s.select(Pos::new(1, 0), Pos::new(1, 0));
+            tx.scroll_to_instant(SCROLLER, 550.0, 0.0);
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.scroll.get()[0], 550.0);
+        let mut drag = |key: &str, offset: f32, dx: f32, dy: f32| {
+            let (x, y) = rt.find(key).unwrap();
+            let (x, y) = (x + offset, y + offset);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_move(x + dx, y + dy);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(x + dx, y + dy);
+            rt.frame(1.0 / 60.0);
+        };
+        drag("resize-1", 0.0, 25.0, 0.0);
+        // The part of the handle hanging outside both the header and the pinned pane.
+        drag("fill-handle-below", 3.0, -20.0, 1.5 * ROW_H);
+        assert_eq!(
+            rt.state.sheet().width(1),
+            crate::engine::sheet::DEFAULT_COL_WIDTH + 25.0
+        );
+        assert_eq!(rt.state.sheet().input(Pos::new(1, 2)), "Wednesday");
+    }
 }

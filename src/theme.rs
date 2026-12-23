@@ -106,7 +106,9 @@ impl Theme {
             (Tint::Blue, true) => 0x22395C,
             (Tint::Purple, true) => 0x3D3159,
             (Tint::Pink, true) => 0x512B3D,
-            (Tint::Black | Tint::White | Tint::Shade { .. }, _) => unreachable!("fixed"),
+            (Tint::Black | Tint::White | Tint::Rgb(_) | Tint::Shade { .. }, _) => {
+                unreachable!("fixed")
+            }
         })
     }
 
@@ -152,7 +154,9 @@ impl Theme {
             (Tint::Blue, true) => 0x6CAEFF,
             (Tint::Purple, true) => 0xC79BFF,
             (Tint::Pink, true) => 0xFF86B5,
-            (Tint::Black | Tint::White | Tint::Shade { .. }, _) => unreachable!("fixed"),
+            (Tint::Black | Tint::White | Tint::Rgb(_) | Tint::Shade { .. }, _) => {
+                unreachable!("fixed")
+            }
         })
     }
 
@@ -215,6 +219,8 @@ pub mod icons {
     icons! {
         SIDEBAR r#"<rect x="2.5" y="4" width="15" height="12" rx="2.5"/><path d="M7.75 4v12"/>"#;
         COMPOSE r#"<path d="M16.5 10.5v4a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h4"/><path d="M8.5 11.5l.5-2.5 6.6-6.6 2 2L11 11z"/>"#;
+        FILTER r#"<path d="M3 5.5h14M5.5 10h9M8 14.5h4"/>"#;
+        FREEZE r#"<rect x="2.5" y="3.5" width="15" height="13" rx="2"/><path d="M7.5 4v12M8 8h9"/>"#;
         SEARCH r#"<circle cx="8.75" cy="8.75" r="5"/><path d="M12.5 12.5l4 4"/>"#;
         BOLD r#"<path stroke-width="2" d="M6.25 4h4.5a3 3 0 0 1 0 6h-4.5zM6.25 10h5.25a3 3 0 0 1 0 6H6.25z"/>"#;
         ITALIC r#"<path d="M8.5 4h6M5.5 16h6M11.5 4l-3 12"/>"#;

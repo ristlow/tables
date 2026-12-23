@@ -59,6 +59,10 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub fn is_checkbox(&self) -> bool {
+        matches!(self, Expr::Call(name, args) if name == "CHECKBOX" && args.is_empty())
+    }
+
     pub fn choices(&self) -> Option<&[Expr]> {
         match self {
             Expr::Call(name, args) if name == "SELECT" && !args.is_empty() => Some(args),
@@ -273,12 +277,16 @@ pub fn parse(src: &str) -> Result<Expr, ErrorKind> {
         i: 0,
         depth: 0,
         selects: 0,
+        checkbox: false,
     };
     let e = p.binary(0)?;
     if p.i != toks.len() {
         return Err(ErrorKind::Parse);
     }
-    // A dropdown belongs to a cell, even when it occurs in an untaken IF branch.
+    // Controls belong to a cell, even when they occur in an untaken IF branch.
+    if p.checkbox && !e.is_checkbox() {
+        return Err(ErrorKind::Checkbox);
+    }
     if p.selects > 0 {
         if p.selects != 1 || !matches!(&e, Expr::Call(name, _) if name == "SELECT") {
             return Err(ErrorKind::SelectNested);
@@ -295,6 +303,7 @@ struct Parser<'a> {
     i: usize,
     depth: u32,
     selects: usize,
+    checkbox: bool,
 }
 
 /// Deeper nesting than any person types; bounds the parser's and evaluator's recursion.
@@ -375,6 +384,8 @@ impl Parser<'_> {
             Tok::Name(name) if self.eat(&Tok::Open) => {
                 if name == "SELECT" {
                     self.selects += 1;
+                } else if name == "CHECKBOX" {
+                    self.checkbox = true;
                 }
                 let mut args = Vec::new();
                 if self.eat(&Tok::Close) {

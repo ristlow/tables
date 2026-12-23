@@ -13,6 +13,9 @@ pub enum ErrorKind {
     Value,
     SelectEmpty,
     SelectNested,
+    Checkbox,
+    Color,
+    Bar,
     Ref,
     Name,
     Num,
@@ -37,7 +40,12 @@ impl ErrorKind {
     pub fn text(self) -> &'static str {
         match self {
             Self::Div0 => "#DIV/0!",
-            Self::Value | Self::SelectEmpty | Self::SelectNested => "#VALUE!",
+            Self::Value
+            | Self::SelectEmpty
+            | Self::SelectNested
+            | Self::Checkbox
+            | Self::Color
+            | Self::Bar => "#VALUE!",
             Self::Ref => "#REF!",
             Self::Name => "#NAME?",
             Self::Num => "#NUM!",
@@ -53,6 +61,9 @@ impl ErrorKind {
             Self::Value => "A value in this formula is the wrong type.",
             Self::SelectEmpty => "SELECT needs at least one option.",
             Self::SelectNested => "SELECT must be the whole formula.",
+            Self::Checkbox => "CHECKBOX() takes no arguments and must be the whole formula.",
+            Self::Color => "COLOR needs a value and a color like “Blue” or “#0000FF”.",
+            Self::Bar => "BAR needs a value and a maximum.",
             Self::Ref => "This formula refers to a cell that no longer exists.",
             Self::Name => "This formula uses a name Tables doesn’t know.",
             Self::Num => "This formula’s result isn’t a valid number.",
