@@ -580,8 +580,8 @@ fn sorting_moves_whole_rows_and_leaves_headers_and_totals() {
 }
 
 #[test]
-fn running_totals_and_an_item_named_sum_are_data() {
-    let s = sheet(&[
+fn running_totals_lookups_and_an_item_named_sum_are_data() {
+    let mut s = sheet(&[
         ("A1", "First"),
         ("B1", "3"),
         ("C1", "=SUM(B$1:B1)"),
@@ -591,6 +591,14 @@ fn running_totals_and_an_item_named_sum_are_data() {
     ]);
     assert_eq!(s.sort_region(pos("A1")), Some(rect("A1:C2")));
     assert_eq!(s.sort_within(rect("A1:C2")), Some(rect("A1:C2")));
+
+    s.enter(pos("A3"), "Last");
+    s.enter(pos("B3"), "1");
+    s.enter(pos("C3"), "=INDEX($B$1:$B$2,1)");
+    assert_eq!(s.sort_region(pos("B1")), Some(rect("A1:C3")));
+    assert_eq!(s.sort_within(rect("A1:C3")), Some(rect("A1:C3")));
+    s.enter(pos("C3"), "=ROUND(AVERAGE(B1:B2),2)");
+    assert_eq!(s.sort_region(pos("B1")), Some(rect("A1:C2")));
 }
 
 #[test]

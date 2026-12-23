@@ -369,16 +369,53 @@ impl Sheet {
         self.grow();
     }
 
-    /// A closing total reads several rows above it. A running total includes its own row.
+    /// A closing total aggregates rows above it. A lookup can read the same range.
     fn is_total(&self, p: Pos) -> bool {
-        self.cell(p).is_some_and(|cell| {
-            cell.is_formula()
-                && parse::references(&cell.input).iter().any(|(r, _)| {
-                    let r = r.rect();
-                    r.rows() > 1 && r.max.row < p.row
-                })
-                && !cell.is_select()
-        })
+        fn totals(expr: &Expr, row: u32) -> bool {
+            match expr {
+                Expr::Call(name, _) if name == "SELECT" => false,
+                Expr::Call(name, args) => {
+                    const AGGREGATES: &[&str] = &[
+                        "SUM",
+                        "SUMIF",
+                        "SUMIFS",
+                        "SUMPRODUCT",
+                        "PRODUCT",
+                        "COUNT",
+                        "COUNTA",
+                        "COUNTBLANK",
+                        "COUNTIF",
+                        "COUNTIFS",
+                        "AVERAGE",
+                        "AVERAGEIF",
+                        "AVERAGEIFS",
+                        "MEDIAN",
+                        "MODE",
+                        "MIN",
+                        "MINIFS",
+                        "MAX",
+                        "MAXIFS",
+                        "STDEV",
+                        "VAR",
+                    ];
+                    args.iter().any(|arg| match arg {
+                        Expr::Ref(r) => {
+                            let r = r.rect();
+                            r.rows() > 1 && r.max.row < row && AGGREGATES.contains(&name.as_str())
+                        }
+                        _ => totals(arg, row),
+                    })
+                }
+                Expr::Binary(_, a, b) => totals(a, row) || totals(b, row),
+                Expr::Neg(a) | Expr::Plus(a) | Expr::Percent(a) => totals(a, row),
+                _ => false,
+            }
+        }
+        self.cell(p)
+            .filter(|cell| cell.is_formula())
+            .is_some_and(|cell| {
+                parse::parse(&cell.input[1..]).is_ok_and(|expr| totals(&expr, p.row))
+            })
     }
 
     /// The part of a selection a sort reorders: its filled rows, without the header or a total
