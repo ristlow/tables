@@ -156,7 +156,7 @@ impl Theme {
         })
     }
 
-    /// The outline of the nth reference in a formula being edited.
+    /// The text and outline of the nth distinct reference in a formula being edited.
     pub fn reference(&self, n: usize) -> Color {
         const CYCLE: [Tint; 6] = [
             Tint::Blue,

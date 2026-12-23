@@ -3,9 +3,12 @@
 //! Only what's in view is built, and an empty cell builds nothing: the ruling is one set of lines
 //! and the selection one box, however large the sheet.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use rune::{
-    Align, Color, Cursor, Drag, El, Key, Phase, PointerPress, Spring, Tx, col, el, icon, text,
-    text_input,
+    Align, Color, ColorSpan, Cursor, Drag, El, Key, Phase, PointerPress, Spring, Tx, col, el, icon,
+    text, text_input,
 };
 use rune_kit::{Kit, ScrollBar};
 
@@ -406,15 +409,55 @@ fn context_menu(app: &mut App, at: PointerPress, tx: &mut Tx, zone: Zone) {
     });
 }
 
+/// The formula bar, cell editor and both grid layers share the same reference colours.
+#[derive(Default)]
+pub struct References {
+    ranges: Vec<(Rect, Color)>,
+    spans: Rc<[ColorSpan]>,
+}
+
+impl References {
+    pub fn new(app: &App, t: &Theme) -> Self {
+        if app.editing.is_none() || app.picking() || app.style().format == Format::Text {
+            return Self::default();
+        }
+        let mut ranges = Vec::new();
+        let mut colors = HashMap::new();
+        let spans = parse::references(&app.input.text)
+            .into_iter()
+            .map(|(reference, bytes)| {
+                // A1 and $A$1 point to the same cell. Outline it only once.
+                let r = reference.rect();
+                let color = *colors.entry((r.min, r.max)).or_insert_with(|| {
+                    let color = t.reference(ranges.len());
+                    ranges.push((app.sheet().trim(clamp(app, r)), color));
+                    color
+                });
+                ColorSpan::new(bytes.start as u32, bytes.end as u32, color)
+            })
+            .collect();
+        Self { ranges, spans }
+    }
+
+    pub fn highlight(&self, field: El) -> El {
+        if self.spans.is_empty() {
+            field
+        } else {
+            field.color_spans_shared(self.spans.clone())
+        }
+    }
+}
+
 /// Which rows a layer of cells shows, and where its first one sits.
 #[derive(Clone, Copy)]
-struct Layer {
+struct Layer<'a> {
     rows: (u32, u32),
     /// The row at y = 0 and the y it starts at.
     origin: (u32, f32),
+    refs: &'a References,
 }
 
-impl Layer {
+impl Layer<'_> {
     fn y(&self, row: u32) -> f32 {
         (f64::from(row) - f64::from(self.origin.0)) as f32 * ROW_H + self.origin.1
     }
@@ -764,18 +807,14 @@ fn marks(app: &App, t: &Theme, layer: Layer) -> Vec<El> {
         );
     }
     if let Some(e) = &app.editing {
-        if e.place != Place::Picker && app.input.text.starts_with('=') {
-            for (i, (reference, _)) in parse::references(&app.input.text).iter().enumerate() {
-                let r = app.sheet().trim(clamp(app, reference.rect()));
-                if meets(layer, r) {
-                    let c = t.reference(i);
-                    out.push(
-                        boxed(app, layer, r)
-                            .key(format!("ref-{i}"))
-                            .fill(c.alpha(0.08))
-                            .border(1.0, c),
-                    );
-                }
+        for (i, &(r, c)) in layer.refs.ranges.iter().enumerate() {
+            if meets(layer, r) {
+                out.push(
+                    boxed(app, layer, r)
+                        .key(format!("ref-{i}"))
+                        .fill(c.alpha(0.08))
+                        .border(1.0, c),
+                );
             }
         }
         if e.place == Place::Bar && meets(layer, Rect::cell(e.pos)) {
@@ -878,7 +917,9 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         let shown = text(app.input.text.clone())
             .font(cell_font(style.bold, style.italic))
             .color(ink);
-        return shown
+        return layer
+            .refs
+            .highlight(shown)
             .truncate_fade()
             .align_y(Align::Center)
             .absolute(x, y)
@@ -945,7 +986,7 @@ fn editor(app: &App, t: &Theme, layer: Layer, p: Pos, place: Place) -> El {
         .fill(t.bg)
         .border(1.0, t.accent)
         .shadow(2.0, 10.0, t.shadow)
-        .child(field)
+        .child(layer.refs.highlight(field))
 }
 
 fn letters(app: &App, t: &Theme) -> Vec<El> {
@@ -1001,7 +1042,7 @@ fn heading(t: &Theme, on: bool, label: String) -> El {
     }
 }
 
-pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
+pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32, refs: &References) -> El {
     let sheet = app.sheet();
     let sel = app.sel().rect();
     let (width, top) = (col_x(sheet, sheet.cols()), strip_height(sheet));
@@ -1024,6 +1065,7 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
             Layer {
                 rows: app.band.rows,
                 origin: (first_row(sheet), 0.0),
+                refs,
             },
         ));
 
@@ -1058,6 +1100,7 @@ pub fn view(app: &App, t: &Theme, kit: &Kit, hair: f32) -> El {
         let head = Layer {
             rows: (0, 1),
             origin: (0, HEAD_H),
+            refs,
         };
         strip = strip.children(layer(app, t, hair, head));
     }

@@ -75,10 +75,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 ),
         );
     } else {
+        let refs = grid::References::new(app, &t);
         main = main
             .child(toolbar(app, &t, inset))
-            .child(formula_bar(app, &t, hair))
-            .child(grid::view(app, &t, &kit, hair));
+            .child(formula_bar(app, &t, hair, &refs))
+            .child(grid::view(app, &t, &kit, hair, &refs));
     }
     let mut root = row()
         .w_full()
@@ -1260,7 +1261,7 @@ fn toolbar(app: &App, t: &Theme, lights: f32) -> El {
         )
 }
 
-fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
+fn formula_bar(app: &App, t: &Theme, hair: f32, refs: &grid::References) -> El {
     let sel = app.sel();
     let r = sel.rect();
     let sheet = app.sheet();
@@ -1345,7 +1346,7 @@ fn formula_bar(app: &App, t: &Theme, hair: f32) -> El {
                 .truncate(),
         )
         .child(el().w(hair).h(16.0).fill(t.edge))
-        .child(input.grow(1.0).min_w(0.0).h_full().px(10.0));
+        .child(refs.highlight(input).grow(1.0).min_w(0.0).h_full().px(10.0));
     if let Some((message, color)) = issue {
         bar = bar.child(
             text(message)

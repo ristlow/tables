@@ -439,6 +439,74 @@ fn return_completes_the_usual_function_first() {
 }
 
 #[test]
+fn formula_references_match_their_outlines_in_both_editors() {
+    let mut w = Window::blank();
+    w.click_cell("A6");
+    let formula = r#"=IF(C2="Æble A1",SUM($A$1:B3),$C$2)"#;
+    w.keys(formula);
+    let t = crate::theme::theme(false);
+    let colored = |w: &mut Window, key: &str| {
+        w.rt.frame_snapshot(0.0)
+            .snapshot
+            .commands
+            .into_iter()
+            .filter_map(|cmd| {
+                if let rune::PaintCommand::Text(run) = cmd
+                    && run.key.as_deref() == Some(key)
+                    && run.color != t.text
+                {
+                    Some((run.display[run.bytes].to_string(), run.color))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        ("C2".to_string(), t.reference(0)),
+        ("$A$1:B3".to_string(), t.reference(1)),
+        ("$C$2".to_string(), t.reference(0)),
+    ];
+    assert_eq!(colored(&mut w, "cell-input"), expected);
+    assert_eq!(colored(&mut w, "bar"), expected);
+    let outlines: Vec<_> =
+        w.rt.elements()
+            .into_iter()
+            .filter(|el| el.key.as_deref().is_some_and(|k| k.starts_with("ref-")))
+            .filter_map(|el| el.border_color)
+            .collect();
+    assert_eq!(outlines, [t.reference(0), t.reference(1)]);
+    w.click("bar");
+    assert_eq!(colored(&mut w, "bar-input"), expected);
+    w.keys("+");
+    w.drag(w.at("D1"), w.at("D4"));
+    w.press(Key::Function(4), Mods::NONE);
+    expected.push(("$D$1:$D$4".to_string(), t.reference(2)));
+    assert_eq!(colored(&mut w, "bar-input"), expected);
+    w.keys("\n");
+    assert_eq!(w.input("A6"), format!("{formula}+$D$1:$D$4"));
+    w.click_cell("A6");
+    assert!(colored(&mut w, "bar").is_empty());
+}
+
+#[test]
+fn dropdown_filters_and_plain_text_do_not_highlight_references() {
+    let mut w = Window::blank();
+    w.keys("=SELECT(B1:B2,\"=A1\")\n");
+    w.click_cell("A1");
+    w.keys("=A1");
+    assert!(w.rt.state.picking());
+    assert!(w.rt.find("ref-0").is_none());
+    w.press(Key::Escape, Mods::NONE);
+    w.click_cell("C1");
+    w.rt.update(|s, tx| {
+        s.command("text", tx);
+    });
+    w.keys("=A1");
+    assert!(w.rt.find("ref-0").is_none());
+}
+
+#[test]
 fn function_names_are_only_completed_outside_quotes() {
     let mut w = Window::blank();
     let formula = r#"=SELECT("A", "A", "B")"#;
