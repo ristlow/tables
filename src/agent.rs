@@ -439,6 +439,9 @@ pub fn call(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Reply {
 }
 
 pub fn prepare(app: &mut App, tool: &str, args: Json, tx: &mut Tx) -> Result<Response, String> {
+    if let Some(why) = &app.link.places[LOCAL].trouble {
+        return Err(format!("{why}. Agent access is paused."));
+    }
     let data = match tool {
         "list_tables" => Ok(list(app)),
         "read_table" => read(app, from(args)?),

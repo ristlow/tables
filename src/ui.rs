@@ -1610,6 +1610,7 @@ fn sync_panel(app: &App, t: &Theme, i: usize) -> El {
         ("the local copies", "Restore Tables")
     };
     let detail = match &place.trouble {
+        Some(why) if i == crate::sync::LOCAL => format!("{why}. Sync and agent access are paused."),
         Some(why) => format!("{why}. Tables will try again automatically."),
         None if added => format!(
             "The folder in {} is empty. New tables will sync either way. Deleted tables can be recovered for 30 days.",

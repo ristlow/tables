@@ -195,7 +195,7 @@ enum Msg {
     /// The window has applied the worker's last batch. Wait a bit if a table was busy.
     Applied(Vec<Snapshot>, bool),
     Choose(usize, PathBuf, PathBuf),
-    Flush(Sender<()>),
+    Flush(Sender<BTreeMap<PathBuf, Synced>>),
 }
 
 #[derive(Clone)]
@@ -765,9 +765,14 @@ fn work(app: &AppHandle<App>, inbox: &Receiver<Msg>) {
             }
         }
         if !flushed.is_empty() {
-            // The app is quitting and waiting. What it has yet to take, it takes next time.
+            // The window can't take updates while quitting. Return the writes that reached
+            // disk, including those from an update still waiting in the window's queue.
             for done in flushed {
-                done.send(()).ok();
+                let saved = syncers
+                    .iter()
+                    .map(|(dir, s)| (dir.clone(), s.synced.clone()))
+                    .collect();
+                done.send(saved).ok();
             }
         } else if !changes.is_empty() {
             applying = true;
@@ -809,6 +814,9 @@ impl App {
     }
 
     pub fn add_drive(&mut self, root: PathBuf, name: String) {
+        if self.link.places[LOCAL].warning() {
+            return;
+        }
         let mut known = false;
         for p in &mut self.link.places {
             if p.root.as_ref() == Some(&root) {
@@ -882,16 +890,25 @@ impl App {
     }
 
     pub fn load_link(&mut self) {
-        if let Some(places) = store::locations(&self.prefs) {
-            self.link.places = places;
-        } else if let (Some(dir), synced) = store::load_link(&self.prefs) {
-            // The old app kept one folder. Only tables known to have reached it belong there.
-            let name = place(&dir);
-            let i = self.add_location(dir, name, true);
-            let p = &mut self.link.places[i];
-            p.files = synced.keys().map(|id| (id.clone(), id.clone())).collect();
-            p.synced = synced;
-            self.save_places();
+        match store::locations(&self.prefs) {
+            Err(why) => {
+                // We don't know which tables were hidden. Leave the original settings intact.
+                self.link.places[LOCAL].trouble = Some(why.into());
+                return;
+            }
+            Ok(Some(places)) => self.link.places = places,
+            Ok(None) => {
+                // The old app kept one folder. Only tables known to have reached it belong there.
+                let (Some(dir), synced) = store::load_link(&self.prefs) else {
+                    return;
+                };
+                let name = place(&dir);
+                let i = self.add_location(dir, name, true);
+                let p = &mut self.link.places[i];
+                p.files = synced.keys().map(|id| (id.clone(), id.clone())).collect();
+                p.synced = synced;
+                self.save_places();
+            }
         }
         let known: BTreeSet<_> = self
             .docs
@@ -899,8 +916,19 @@ impl App {
             .map(|d| &d.id)
             .chain(self.deleted.iter().map(|d| &d.doc.id))
             .collect();
+        let listed = self.prefs.get::<String>(store::IDS).unwrap_or_default();
         for place in &mut self.link.places {
-            place.files.retain(|id, _| known.contains(id));
+            place.files.retain(|id, file| {
+                if known.contains(id) {
+                    return true;
+                }
+                // Still listed but unreadable here. Take the folder's copy on the next scan.
+                let damaged = listed.split_whitespace().any(|entry| entry == id);
+                if damaged {
+                    place.synced.remove(file);
+                }
+                damaged
+            });
         }
     }
 
@@ -973,7 +1001,9 @@ impl App {
     }
 
     pub fn save_places(&mut self) {
-        store::save_locations(&mut self.prefs, &self.link.places);
+        if !self.link.places[LOCAL].warning() {
+            store::save_locations(&mut self.prefs, &self.link.places);
+        }
     }
 
     pub fn tables_saved(&self) {
@@ -983,7 +1013,10 @@ impl App {
     }
 
     fn snapshots(&self) -> Vec<Snapshot> {
-        let mut saved = store::raw(&self.prefs);
+        if !self.link.places.iter().any(|p| p.watching) {
+            return Vec::new();
+        }
+        let mut saved = store::raw(&self.prefs, &self.docs);
         self.link
             .places
             .iter()
@@ -1009,12 +1042,19 @@ impl App {
     }
 
     /// Waits, briefly, for edits to reach the folders before quitting.
-    pub fn flush(&self) {
+    pub fn flush(&mut self) {
         if let Some(worker) = &self.link.worker {
             self.tables_saved();
             let (done, wait) = channel();
-            if worker.send(Msg::Flush(done)).is_ok() {
-                wait.recv_timeout(FLUSH).ok();
+            if worker.send(Msg::Flush(done)).is_ok()
+                && let Ok(mut saved) = wait.recv_timeout(FLUSH)
+            {
+                for p in &mut self.link.places {
+                    if let Some(history) = p.dir.as_ref().and_then(|dir| saved.remove(dir)) {
+                        p.synced = history;
+                    }
+                }
+                self.save_places();
             }
         }
     }
@@ -1040,10 +1080,25 @@ impl App {
         }
     }
 
-    pub fn release(&mut self, id: &str) {
+    fn release(&mut self, id: &str) {
         for p in &mut self.link.places {
             p.leaving.remove(id);
         }
+    }
+
+    /// Keep a deleted table's location, but don't claim a filename we never synced.
+    /// The folder may already have an unrelated file by that name.
+    pub fn remember_deletion(&mut self, id: &str) {
+        self.release(id);
+        let i = self.location(id);
+        let p = &self.link.places[i];
+        if let Some(name) = p.files.get(id)
+            && !p.synced.contains_key(name)
+        {
+            let unused = p.free_name(&self.new_id());
+            self.link.places[i].files.insert(id.into(), unused);
+        }
+        self.save_places();
     }
 
     /// The folder has unexpectedly emptied. Either keep our copies for 30 days or send them back.
@@ -1079,7 +1134,7 @@ impl App {
     /// Takes in a batch from the worker. A local edit or move made in the meantime wins
     /// another comparison, and a table with a half-typed cell never closes under the person.
     fn absorb(&mut self, batch: Vec<Work>, tx: &mut Tx) {
-        let saved = store::raw(&self.prefs);
+        let saved = store::raw(&self.prefs, &self.docs);
         let mut changed = false;
         let mut deferred = false;
         for work in batch {
@@ -1273,6 +1328,19 @@ mod tests {
             i
         }
 
+        /// Quit with the worker running, leaving its updates queued in the window.
+        fn quit(&mut self, before: impl FnOnce(&mut Self)) {
+            let app = crate::build(|| App::with(Prefs::memory()));
+            let handle = app.handle();
+            let (send, inbox) = channel();
+            let worker = std::thread::spawn(move || work(&handle, &inbox));
+            self.app.link.worker = Some(send);
+            before(self);
+            self.app.flush();
+            self.app.link.worker = None;
+            worker.join().unwrap();
+        }
+
         fn restart(&mut self) {
             let prefs = std::mem::replace(&mut self.app.prefs, Prefs::memory());
             self.app = App::with(prefs);
@@ -1367,27 +1435,15 @@ mod tests {
         let mut mac = Mac::new();
         let i = mac.join(&shared.0);
         mac.app.put_in("trip", i);
-        let first = mac.app.snapshots();
-        mac.delete("trip");
-        let deleted = mac.app.snapshots();
-
-        // Keep the worker's first update queued in the window until after the second save.
-        let app = crate::build(|| App::with(Prefs::memory()));
-        let handle = app.handle();
-        let (send, inbox) = channel();
-        let worker = std::thread::spawn(move || work(&handle, &inbox));
-        send.send(Msg::Saved(first)).unwrap();
-        let start = std::time::Instant::now();
-        while !file(&shared.0, "trip").exists() {
-            assert!(start.elapsed() < FLUSH);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        send.send(Msg::Saved(deleted)).unwrap();
-        let (done, wait) = channel();
-        send.send(Msg::Flush(done)).unwrap();
-        wait.recv_timeout(FLUSH).unwrap();
-        drop(send);
-        worker.join().unwrap();
+        mac.quit(|mac| {
+            mac.app.tables_saved();
+            let start = std::time::Instant::now();
+            while !file(&shared.0, "trip").exists() {
+                assert!(start.elapsed() < FLUSH);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            mac.delete("trip");
+        });
         assert!(shared.files().is_empty());
     }
 
@@ -1402,6 +1458,16 @@ mod tests {
         a.sync();
         assert_eq!(a.cell("trip"), "wanted");
         assert!(a.app.deleted.is_empty());
+        #[cfg(unix)]
+        assert!(
+            crate::agent::call(
+                &mut a.app,
+                "restore_table",
+                serde_json::json!({"table": "trip"}),
+                &mut a.tx
+            )
+            .is_err()
+        );
 
         a.set("books", "wanted");
         b.delete("books");
@@ -1636,21 +1702,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_agent_cannot_restore_over_an_edit_from_another_mac() {
-        use crate::agent::call;
-        use serde_json::json;
-
-        let shared = Shared::new("agent-outlive");
-        let (mut a, mut b) = (Mac::joined(&shared), Mac::joined(&shared));
-        let args = json!({"table": "trip"});
-        call(&mut a.app, "delete_table", args.clone(), &mut a.tx).unwrap();
-        b.set("trip", "changed elsewhere");
-        a.sync();
-        b.sync();
-        a.sync();
-        assert!(call(&mut a.app, "restore_table", args, &mut a.tx).is_err());
-        assert_eq!(a.cell("trip"), "changed elsewhere");
-        assert!(a.app.deleted.is_empty());
+    fn unreadable_locations_never_expose_hidden_tables_to_agents() {
+        let mut mac = Mac::new();
+        mac.app.prefs.set("locations", "broken").unwrap();
+        mac.restart();
+        mac.app
+            .add_drive("Example/Dropbox".into(), "Dropbox".into());
+        mac.app.save_places();
+        assert_eq!(
+            mac.app.prefs.get::<String>("locations").as_deref(),
+            Some("broken")
+        );
+        assert!(mac.app.link.places[LOCAL].warning());
+        for tool in ["list_tables", "list_deleted_tables", "read_table"] {
+            assert!(
+                crate::agent::call(
+                    &mut mac.app,
+                    tool,
+                    serde_json::json!({"table":"trip"}),
+                    &mut mac.tx
+                )
+                .is_err()
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1771,9 +1845,10 @@ mod tests {
         let mut mac = Mac::new();
         mac.app.add_drive(drive.0.clone(), "Dropbox".into());
         mac.app.transfer("trip", 1, false, &mut mac.tx);
-        mac.sync();
+        // The first file was written while quitting, before the window took the update.
+        mac.quit(|_| {});
+        assert!(file(&dir, "trip").exists());
         std::fs::remove_dir_all(&dir).unwrap();
-        mac.sync();
         mac.restart();
         mac.sync();
         assert!(mac.app.link.places[1].empty);
@@ -1990,6 +2065,40 @@ mod tests {
         assert_eq!(a.app.location("trip"), i);
         assert_eq!(to.files().len(), 5);
         assert_eq!(from.files().len(), 3);
+    }
+
+    #[test]
+    fn deleting_before_the_first_sync_keeps_both_tables_with_the_same_name() {
+        let cloud = Shared::new("deleted-collision");
+        let mut a = Mac::new();
+        let mut b = Mac::joined(&cloud);
+        b.set("trip", "theirs");
+        b.sync();
+        let i = a.join(&cloud.0);
+        a.set("trip", "ours");
+        a.app.transfer("trip", i, false, &mut a.tx);
+        a.delete("trip");
+        a.sync();
+        a.restart();
+        a.app.restore("trip", &mut a.tx);
+        a.sync();
+        b.sync();
+        assert_eq!(a.cell("trip"), "ours");
+        assert_eq!(b.cell("trip"), "theirs");
+        assert_eq!(cloud.files().len(), 5);
+    }
+
+    #[test]
+    fn an_unreadable_local_copy_is_not_a_deletion() {
+        let cloud = Shared::new("unreadable");
+        let mut mac = Mac::joined(&cloud);
+        mac.set("trip", "saved");
+        mac.sync();
+        mac.app.prefs.set("table.trip", "broken").unwrap();
+        mac.restart();
+        mac.sync();
+        assert!(file(&cloud.0, "trip").exists());
+        assert_eq!(mac.cell("trip"), "saved");
     }
 
     #[test]

@@ -531,8 +531,7 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = self.deleted[0].doc.id.clone();
-            self.release(&id);
-            self.save_places();
+            self.remember_deletion(&id);
         }
         if self.docs.is_empty() {
             self.open = 0;

@@ -129,7 +129,7 @@ impl Saved {
     }
 }
 
-const IDS: &str = "tables";
+pub const IDS: &str = "tables";
 
 fn key(id: &str) -> String {
     format!("table.{id}")
@@ -149,12 +149,11 @@ pub fn save(prefs: &mut Prefs, doc: &Doc) -> bool {
     prefs.set(&key(&doc.id), &Saved::of(doc).json()).is_ok()
 }
 
-/// Every table as written, by id.
+/// The saved versions of the live tables. A damaged record that failed to load isn't live.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn raw(prefs: &Prefs) -> BTreeMap<String, String> {
-    let ids: String = prefs.get(IDS).unwrap_or_default();
-    ids.split_whitespace()
-        .filter_map(|id| Some((id.to_string(), prefs.get(&key(id))?)))
+pub fn raw(prefs: &Prefs, docs: &[Doc]) -> BTreeMap<String, String> {
+    docs.iter()
+        .filter_map(|doc| Some((doc.id.clone(), prefs.get(&key(&doc.id))?)))
         .collect()
 }
 
@@ -174,10 +173,16 @@ pub fn load_link(prefs: &Prefs) -> (Option<PathBuf>, Synced) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn locations(prefs: &Prefs) -> Option<Vec<Location>> {
-    let list = prefs.get::<String>("locations")?;
-    let places: Vec<Location> = serde_json::from_str(&list).ok()?;
-    places.first()?.dir.is_none().then_some(places)
+pub fn locations(prefs: &Prefs) -> Result<Option<Vec<Location>>, &'static str> {
+    if !prefs.contains("locations") {
+        return Ok(None);
+    }
+    let places = prefs
+        .get::<String>("locations")
+        .and_then(|list| serde_json::from_str::<Vec<Location>>(&list).ok())
+        .filter(|places| places.first().is_some_and(|p| p.dir.is_none()))
+        .ok_or("Couldn’t read the saved locations")?;
+    Ok(Some(places))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
