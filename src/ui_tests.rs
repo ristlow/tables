@@ -1586,6 +1586,15 @@ mod agent {
         assert!(w.agent("format_cells", mixed).is_err());
         assert!(w.rt.state.sheet().cells().is_empty());
         assert!(w.rt.state.doc().undo.is_empty());
+
+        // The limit counts cells created, even when two styles cover the same ones.
+        let overlap = json!([
+            {"range":"A2:A10002","bold":true}, {"range":"A2:A10002","italic":true}
+        ]);
+        w.agent("format_cells", json!({"table": id, "formats": overlap}))
+            .unwrap();
+        let last = w.rt.state.sheet().style(pos("A10002"));
+        assert!(last.bold && last.italic);
     }
 
     #[test]
@@ -1595,6 +1604,9 @@ mod agent {
             (json!({"range":"B2", "fill":"NotAColor"}), "fill"),
             (json!({"range":"B2", "color":"NotAColor"}), "color"),
             (json!({"range":"B2", "bold":"yes"}), "bold"),
+            (json!({"range":"B2", "bold":null}), "bold"),
+            (json!({"range":"B2", "italic":null}), "italic"),
+            (json!({"range":"B2", "format":null}), "format"),
             (json!({"range":"B2", "align":"Middle"}), "align"),
             (json!({"range":"B2", "decimals":11}), "decimals"),
             (json!({"range":"B2", "bord":true}), "bord"),

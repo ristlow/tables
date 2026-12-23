@@ -1,6 +1,6 @@
 //! What a local agent can do to the tables in visible locations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -25,7 +25,7 @@ use crate::sync::LOCAL;
 /// The most cells one read returns.
 const READ_LIMIT: u32 = 5_000;
 /// The most cells one call may format beyond the ones in use, each of which it creates.
-const FORMAT_LIMIT: u64 = 20_000;
+const FORMAT_LIMIT: usize = 20_000;
 /// The most entries in each of results, errors and new_errors.
 const REPORT_LIMIT: usize = 100;
 
@@ -346,12 +346,12 @@ impl Restyle {
     fn read(mut fields: Map<String, Json>) -> Result<(String, Self), String> {
         let range = given(&mut fields, "range")?.ok_or("range: Give a range like A1:D1.")?;
         let style = Self {
-            bold: given(&mut fields, "bold")?.flatten(),
-            italic: given(&mut fields, "italic")?.flatten(),
+            bold: given(&mut fields, "bold")?,
+            italic: given(&mut fields, "italic")?,
             align: given(&mut fields, "align")?,
             color: given(&mut fields, "color")?,
             fill: given(&mut fields, "fill")?,
-            format: given(&mut fields, "format")?.flatten(),
+            format: given(&mut fields, "format")?,
             decimals: given(&mut fields, "decimals")?,
         };
         if let Some(name) = fields.keys().next() {
@@ -890,16 +890,17 @@ fn format(app: &mut App, a: Formatting, tx: &mut Tx) -> Reply {
 
     // Check the whole request against the original sheet before making a single undo step.
     let sheet = &app.docs[i].sheet;
-    let mut new = 0;
+    let mut new = HashSet::new();
     let mut edits = Vec::new();
     let mut check = |fields| -> Result<(), String> {
         let (ranges, style) = Restyle::read(fields)?;
         for range in ranges.split(',') {
             let r = sheet.trim(rect(range.trim()).map_err(|e| format!("range: {e}"))?);
-            // A distant cell doesn't make all the empty cells before it free to format.
-            new += u64::from(r.cols()) * u64::from(r.rows()) - sheet.filled(r).len() as u64;
-            if new > FORMAT_LIMIT {
-                return Err("range: That is too many cells to format at once.".into());
+            // Overlapping styles create each empty cell only once.
+            for p in r.iter() {
+                if sheet.cell(p).is_none() && new.insert(p) && new.len() > FORMAT_LIMIT {
+                    return Err("range: That is too many cells to format at once.".into());
+                }
             }
             edits.push((r, style));
         }
